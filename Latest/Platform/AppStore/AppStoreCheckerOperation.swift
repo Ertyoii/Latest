@@ -379,7 +379,8 @@ extension AppStoreUpdateCheckerOperation {
       return
     }
     AppStoreUpdater.enqueueUpdate(
-      for: app, appStoreIdentifier: entry.appStoreIdentifier, pageURL: entry.pageURL)
+      for: app, appStoreIdentifier: entry.appStoreIdentifier, pageURL: entry.pageURL,
+      targetVersion: entry.versionNumber)
   }
 
   private static func openAppStorePage(for entry: AppStoreEntry) {
