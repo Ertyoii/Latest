@@ -155,8 +155,9 @@ final class AppDependencyBoundaryTest: XCTestCase {
     let (settings, defaults, suiteName) = try makeSettings()
     defer { defaults.removePersistentDomain(forName: suiteName) }
     let workspace = StubApplicationWorkspace()
+    let checking = StubUpdateCheckingCommands()
     let commands = AppCommands(
-      updateCheckingService: StubUpdateCheckingCommands(),
+      updateCheckingService: checking,
       updatesListViewModel: UpdatesListViewModel(
         settings: settings,
         appProvider: StubAppProvider(apps: []),
@@ -167,10 +168,12 @@ final class AppDependencyBoundaryTest: XCTestCase {
       workspace: workspace
     )
 
+    commands.reload()
     commands.changeSortOrder(.name)
     commands.showInstalledUpdates.toggle()
     commands.visitWebsite()
 
+    XCTAssertEqual(checking.checkCount, 1)
     XCTAssertEqual(settings.sortOrder, .name)
     XCTAssertFalse(settings.showInstalledUpdates)
     XCTAssertEqual(
@@ -268,7 +271,8 @@ final class StubApplicationWorkspace: ApplicationWorkspace {
 
 @MainActor
 private final class StubUpdateCheckingCommands: UpdateCheckingCommandHandling {
-  func checkForUpdates() {}
+  private(set) var checkCount = 0
+  func checkForUpdates() { checkCount += 1 }
   func updateAll() {}
 }
 

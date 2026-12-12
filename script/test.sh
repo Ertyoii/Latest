@@ -1,48 +1,75 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODE=unit
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODE=
 COVERAGE=NO
 FILTERS=()
-ONLY_TARGETS=()
+HAS_SELECTION=false
 for argument in "$@"; do
   case "$argument" in
-    --integration) MODE=integration ;;
-    --ui) MODE=ui ;;
-    --all) MODE=all ;;
+    --integration|--ui|--background|--all)
+      if [[ -n "$MODE" && "$MODE" != "${argument#--}" ]]; then
+        echo "Choose one test mode. Cannot combine --$MODE and $argument." >&2
+        exit 2
+      fi
+      MODE="${argument#--}" ;;
     --coverage) COVERAGE=YES ;;
     -only-testing:*|-skip-testing:*)
-      target="${argument#*:}"
-      target="${target%%/*}"
-      case "$target" in
-        'Latest Unit Tests'|'Latest Tests') ;;
-        *) echo "Unknown test target: $target" >&2; exit 2 ;;
-      esac
       FILTERS+=("$argument")
-      [[ "$argument" != -only-testing:* ]] || ONLY_TARGETS+=("$target") ;;
+      [[ "$argument" != -only-testing:* ]] || HAS_SELECTION=true ;;
     --help)
-      echo "Usage: $0 [--integration|--ui|--all] [--coverage] [-only-testing:target/class/method]"
+      echo "Usage: $0 [--integration|--background|--ui|--all] [--coverage] [-only-testing:target/class/method]"
       echo "Default: unhosted unit tests. --integration: background app-hosted checks."
-      echo "--ui: foreground app-hosted window/input checks. --all: all three, sequentially."
+      echo "--background: both noninteractive lanes. --ui: foreground window/input checks."
+      echo "--all: all three sequentially, including foreground tests."
       exit 0 ;;
     *) echo "Unknown argument: $argument" >&2; exit 2 ;;
   esac
 done
 
-if [[ "$MODE" != all ]]; then
-  expected_target='Latest Tests'
-  [[ "$MODE" != unit ]] || expected_target='Latest Unit Tests'
-  for filter in ${FILTERS[@]+"${FILTERS[@]}"}; do
-    target="${filter#*:}"
-    target="${target%%/*}"
-    if [[ "$target" != "$expected_target" ]]; then
-      echo "Target '$target' is outside the $MODE lane; choose --integration, --ui, or --all as appropriate." >&2
-      exit 2
-    fi
-  done
-fi
+case "${MODE:-unit}" in
+  background) LANES=(unit integration) ;;
+  all) LANES=(unit integration ui) ;;
+  *) LANES=("${MODE:-unit}") ;;
+esac
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Both hosted plans use the same Xcode target. Resolve classes before launching
+# either host so a focused integration test never opts into window activation.
+FILTER_LANES=()
+ui_classes=
+for filter in ${FILTERS[@]+"${FILTERS[@]}"}; do
+  selector="${filter#*:}"
+  case "$selector" in
+    'Latest Unit Tests'|'Latest Unit Tests/'*) lanes=unit ;;
+    'Latest Tests') lanes="integration ui" ;;
+    'Latest Tests/'*)
+      if [[ -z "${ui_classes:-}" ]]; then
+        ui_classes="$(/usr/bin/python3 -c '
+import json, sys
+with open(sys.argv[1]) as plan:
+    targets = [t for t in json.load(plan)["testTargets"] if t["target"]["name"] == "Latest Tests"]
+if len(targets) != 1 or not targets[0].get("selectedTests"):
+    sys.exit("LatestUI must select classes for the Latest Tests target")
+print(*targets[0]["selectedTests"], sep="\n")
+' "$ROOT_DIR/Tests/LatestUI.xctestplan")"
+      fi
+      suite="${selector#*/}"
+      lanes=integration
+      if grep -Fxq -- "${suite%%/*}" <<< "$ui_classes"; then lanes=ui; fi ;;
+    *) echo "Unknown test target: ${selector%%/*}" >&2; exit 2 ;;
+  esac
+  matches=false
+  for lane in "${LANES[@]}"; do
+    [[ " $lanes " != *" $lane "* ]] || matches=true
+  done
+  if [[ "$matches" == false ]]; then
+    echo "Test '$selector' is outside the ${MODE:-unit} lane." >&2
+    exit 2
+  fi
+  FILTER_LANES+=("$lanes")
+done
+
 BUILD_DIR="$ROOT_DIR/build"
 DERIVED_DATA="$BUILD_DIR/DerivedData"
 MODULE_CACHE="$BUILD_DIR/ModuleCache"
@@ -53,33 +80,22 @@ mkdir -p "$BUILD_DIR" "$MODULE_CACHE"
 "$ROOT_DIR/script/check_structure.sh"
 
 run_lane() {
-  local lane="$1" scheme='Latest' target='Latest Tests'
-  local arguments=() filter selected_target has_selection=false
-  export TEST_RUNNER_LATEST_UI_TESTS=0
-  export LATEST_UI_TESTS=0
-  if [[ "$lane" == unit ]]; then
-    scheme='Latest Unit Tests'
-    target='Latest Unit Tests'
-  else
-    arguments+=(-testPlan LatestIntegration)
-    if [[ "$lane" == ui ]]; then
-      # Plan names use the acronym rather than title case.
-      arguments=(-testPlan LatestUI)
-      export TEST_RUNNER_LATEST_UI_TESTS=1
-      export LATEST_UI_TESTS=1
-    fi
-  fi
-  for selected_target in ${ONLY_TARGETS[@]+"${ONLY_TARGETS[@]}"}; do
-    [[ "$selected_target" != "$target" ]] || has_selection=true
+  local lane="$1" scheme='Latest' index
+  local arguments=() selected=false
+  export TEST_RUNNER_LATEST_UI_TESTS=0 LATEST_UI_TESTS=0
+  case "$lane" in
+    unit) scheme='Latest Unit Tests' ;;
+    integration) arguments+=(-testPlan LatestIntegration) ;;
+    ui)
+      arguments+=(-testPlan LatestUI)
+      export TEST_RUNNER_LATEST_UI_TESTS=1 LATEST_UI_TESTS=1 ;;
+  esac
+  for index in "${!FILTERS[@]}"; do
+    [[ " ${FILTER_LANES[index]} " == *" $lane "* ]] || continue
+    arguments+=("${FILTERS[index]}")
+    [[ "${FILTERS[index]}" != -only-testing:* ]] || selected=true
   done
-  if [[ "${#ONLY_TARGETS[@]}" != 0 && "$has_selection" == false ]]; then
-    return
-  fi
-  for filter in ${FILTERS[@]+"${FILTERS[@]}"}; do
-    selected_target="${filter#*:}"
-    selected_target="${selected_target%%/*}"
-    [[ "$selected_target" != "$target" ]] || arguments+=("$filter")
-  done
+  if [[ "$HAS_SELECTION" == true && "$selected" == false ]]; then return 0; fi
   [[ "$lane" != ui ]] || echo "UI tests open production windows and may take keyboard focus."
   echo "Running $lane tests (coverage=$COVERAGE)"
 
@@ -105,10 +121,6 @@ run_lane() {
     test
 }
 
-if [[ "$MODE" == all ]]; then
-  run_lane unit
-  run_lane integration
-  run_lane ui
-else
-  run_lane "$MODE"
-fi
+for lane in "${LANES[@]}"; do
+  run_lane "$lane"
+done

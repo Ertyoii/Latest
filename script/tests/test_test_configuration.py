@@ -1,4 +1,4 @@
-"""Execution boundaries: pure tests must never acquire an application host."""
+"""Verify the build and test plans used by local runs and CI."""
 
 import json
 from pathlib import Path
@@ -33,16 +33,32 @@ class TestConfigurationTest(unittest.TestCase):
 
         visit(cls.objects[project["rootObject"]]["mainGroup"], ROOT)
 
-    def sources(self, target):
+    def files(self, target, phase_type):
         return {self.objects[build_file]["fileRef"]
                 for phase in target["buildPhases"]
-                if self.objects[phase]["isa"] == "PBXSourcesBuildPhase"
+                if self.objects[phase]["isa"] == phase_type
                 for build_file in self.objects[phase]["files"]}
+
+    def sources(self, target):
+        return self.files(target, "PBXSourcesBuildPhase")
 
     def configurations(self, target):
         config_list = self.objects[target["buildConfigurationList"]]
         return [self.objects[identifier]["buildSettings"]
                 for identifier in config_list["buildConfigurations"]]
+
+    def test_app_versions_have_bundled_offline_release_notes(self):
+        target = self.targets["Latest"]
+        catalog = ROOT / "Latest/Resources/LatestReleaseNotes.json"
+        resources = self.files(target, "PBXResourcesBuildPhase")
+        self.assertIn(catalog, [self.paths.get(ref) for ref in resources])
+        notes = json.loads(catalog.read_text())
+        self.assertIsInstance(notes, dict)
+        for version, text in notes.items():
+            self.assertIsInstance(text, str, version)
+        for config in self.configurations(target):
+            version = config["MARKETING_VERSION"]
+            self.assertTrue(notes.get(version, "").strip(), f"Missing release notes for {version}")
 
     def test_unit_target_is_unhosted_and_reuses_real_production_sources(self):
         target = self.targets["Latest Unit Tests"]
@@ -76,13 +92,23 @@ class TestConfigurationTest(unittest.TestCase):
         def plan(name):
             return json.loads((ROOT / f"Tests/Latest{name}.xctestplan").read_text())
 
-        integration, ui = plan("Integration"), plan("UI")
-        selected_ui = set(ui["testTargets"][0]["selectedTests"])
-        excluded = set(integration["testTargets"][0]["skippedTests"])
+        def hosted(name):
+            target, = (t for t in plan(name)["testTargets"] if t["target"]["name"] == "Latest Tests")
+            return target
+
+        selected_ui = set(hosted("UI")["selectedTests"])
+        excluded = set(hosted("Integration")["skippedTests"])
         self.assertTrue(selected_ui)
-        self.assertLessEqual(selected_ui, excluded)
-        self.assertIn("AppPerformanceTest", excluded)
-        self.assertIn("ComplexityBenchmarkTest/testComplexityBenchmarks()", excluded)
+        self.assertTrue(all("/" not in suite for suite in selected_ui),
+                        "The runner routes hosted tests by class")
+        app = set(hosted("AppBenchmarks")["selectedTests"])
+        complexity = set(hosted("ComplexityBenchmarks")["selectedTests"])
+        self.assertIn("AppPerformanceTest", app)
+        self.assertIn("ComplexityBenchmarkTest/testComplexityBenchmarks()", complexity)
+        benchmarks = app | complexity
+        self.assertTrue(selected_ui.isdisjoint(test.split("/")[0] for test in benchmarks))
+        self.assertEqual(excluded, selected_ui | benchmarks,
+                         "Hosted tests must belong to a plan")
         for name, foreground in (("Integration", "0"), ("UI", "1"),
                                  ("AppBenchmarks", "1"), ("ComplexityBenchmarks", "0")):
             data = plan(name)

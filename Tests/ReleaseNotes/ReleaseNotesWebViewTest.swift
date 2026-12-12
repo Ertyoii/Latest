@@ -8,10 +8,9 @@ import XCTest
 
 @testable import Latest
 
-final class ReleaseNotesWebViewTest: XCTestCase {
-  @MainActor
+@MainActor
+final class ReleaseNotesRenderingTest: XCTestCase {
   func testChromeReleaseNotesRenderSecurityEntriesOnSeparateLines() async throws {
-    try requireUITests()
     let html = """
       <div class='post'><h2>Stable Channel Update for Desktop</h2>
       <script type='text/template'>
@@ -42,24 +41,15 @@ final class ReleaseNotesWebViewTest: XCTestCase {
       content.runs.first { $0.text == "571156746" }?.link,
       URL(string: "https://issues.chromium.org/issues/571156746"))
     let app = makeTestApp(name: "Chrome", version: "156.0.8078.74")
-    let window = try await makeLatestTestWindow(
-      content: ReleaseNotesDetailSurface(app: app, contentState: .text(content)), testCase: self)
+    let host = NSHostingView(
+      rootView: ReleaseNotesDetailSurface(app: app, contentState: .text(content)))
+    let window = offscreenTestWindow(host, width: 680, height: 480)
     defer { window.close() }
-    let host = try XCTUnwrap(window.contentView)
-    var renderer: WKWebView?
-    let deadline = ContinuousClock.now + .seconds(5)
-    repeat {
-      host.layoutSubtreeIfNeeded()
-      renderer = host.descendant(of: WKWebView.self)
-      if renderer != nil { break }
-      try await Task.sleep(for: .milliseconds(20))
-    } while ContinuousClock.now < deadline
-    let web = try XCTUnwrap(renderer, "The production release-note renderer must mount")
+    let web = try XCTUnwrap(host.descendant(of: WKWebView.self))
     try await waitForWebPaint(web)
     let text =
       try await web.evaluateJavaScript("document.querySelector('main').innerText") as? String
     XCTAssertEqual(text, content.string)
-    let bitmap = try await settledWindowBitmap(window)
     let tops =
       try await web.evaluateJavaScript(
         """
@@ -85,98 +75,9 @@ final class ReleaseNotesWebViewTest: XCTestCase {
         next - first, 15,
         "Each heading and security entry must start on a new line; positions=\(positions)")
     }
-    let attachment = XCTAttachment(
-      image: NSImage(cgImage: try XCTUnwrap(bitmap.cgImage), size: bitmap.size))
-    attachment.name = "chrome-release-notes-blocks"
-    attachment.lifetime = .keepAlways
-    add(attachment)
   }
 
-  @MainActor
-  func testReleaseNotesBackgroundDoesNotFlashWhileLoading() async throws {
-    try requireUITests()
-    let app = makeTestApp(name: "First paint", version: "1")
-    for dark in [true, false] {
-      let host = NSHostingView(
-        rootView: AnyView(Color(nsColor: .textBackgroundColor)))
-      let window = NSWindow(
-        contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
-        styleMask: [.titled], backing: .buffered, defer: false)
-      window.isReleasedWhenClosed = false
-      window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-      window.contentView = host
-      defer { window.close() }
-      window.orderFront(nil)
-      host.layoutSubtreeIfNeeded()
-      let shareable = try await SCShareableContent.currentProcess
-      let capturedWindow = try XCTUnwrap(
-        shareable.windows.first { $0.windowID == window.windowNumber })
-      let configuration = SCStreamConfiguration()
-      configuration.width = 480
-      configuration.height = Int(window.frame.height)
-      configuration.minimumFrameInterval = CMTime(value: 1, timescale: 120)
-      configuration.pixelFormat = kCVPixelFormatType_32BGRA
-      configuration.showsCursor = false
-      let frames = ReleaseNotesBackgroundFrames()
-      let stream = SCStream(
-        filter: SCContentFilter(desktopIndependentWindow: capturedWindow),
-        configuration: configuration, delegate: nil)
-      try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: .main)
-      try await stream.startCapture()
-      do {
-        for _ in 0..<100 where frames.brightness.isEmpty {
-          try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertFalse(frames.brightness.isEmpty, "Capture must start before loading the page")
-        // Mount fresh renderers after capture starts. Pre-mounting a hidden
-        // WebView warms WebKit and misses the actual cold-start transition.
-        for index in 0..<6 {
-          let text = "Release notes selection \(index)"
-          host.rootView = AnyView(
-            ReleaseNotesDetailSurface(
-              app: app, contentState: .text(ReleaseNotesContent(string: text))
-            )
-            .id(index / 2))
-          host.layoutSubtreeIfNeeded()
-          let web = try XCTUnwrap(host.descendant(of: WKWebView.self))
-          try await waitForWebContent(web, containing: text)
-          try await Task.sleep(for: .milliseconds(100))
-        }
-        let bitmap = try await settledWindowBitmap(window)
-        let attachment = XCTAttachment(
-          image: NSImage(cgImage: try XCTUnwrap(bitmap.cgImage), size: bitmap.size))
-        attachment.name = "release-notes-background-\(dark ? "dark" : "light")"
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        // WebKit's content process can receive appearance changes after the
-        // native host. Model that interval explicitly: the page must not paint
-        // an opposite-scheme rectangle over the native detail background.
-        let web = try XCTUnwrap(host.descendant(of: WKWebView.self))
-        _ = try await web.evaluateJavaScript(
-          "document.documentElement.style.colorScheme = '\(dark ? "light" : "dark")'")
-        _ = try await web.takeSnapshot(configuration: nil)
-        try await Task.sleep(for: .milliseconds(100))
-        try await stream.stopCapture()
-      } catch {
-        try? await stream.stopCapture()
-        throw error
-      }
-      XCTAssertGreaterThan(frames.brightness.count, 3, "Capture must include the page transitions")
-      if dark {
-        XCTAssertLessThan(
-          frames.brightness.max() ?? 1, 0.3,
-          "The dark release-notes background must never flash white, including its first paint")
-      } else {
-        XCTAssertGreaterThan(
-          frames.brightness.min() ?? 0, 0.85,
-          "The light release-notes background must remain light while pages load")
-      }
-    }
-  }
-
-  @MainActor
-  func testReleaseNotesTextPreservesRichTextSelectionCopyAndAccessibility() async throws {
-    try requireUITests()
+  func testReleaseNotesSelectionLinksAndWebViewRestrictions() async throws {
     let source = NSMutableAttributedString(string: "Bold link\tbody\nSecond paragraph")
     let fullRange = NSRange(location: 0, length: source.length)
     let linkRange = (source.string as NSString).range(of: "link")
@@ -200,14 +101,8 @@ final class ReleaseNotesWebViewTest: XCTestCase {
 
     let hostingView = NSHostingView(
       rootView: ReleaseNotesWebView(text: ReleaseNotesLegacyBridge.content(from: source)))
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 480, height: 280),
-      styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    window.contentView = hostingView
+    let window = offscreenTestWindow(hostingView, width: 480, height: 280)
     defer { window.close() }
-    window.orderFront(nil)
-    hostingView.layoutSubtreeIfNeeded()
     let web = try XCTUnwrap(hostingView.descendant(of: WKWebView.self))
     try await waitForWebContent(web, containing: "Second paragraph")
     let href = try await web.evaluateJavaScript("document.querySelector('a').href") as? String
@@ -226,9 +121,7 @@ final class ReleaseNotesWebViewTest: XCTestCase {
     XCTAssertFalse(web.allowsMagnification)
   }
 
-  @MainActor
   func testReleaseNotesWebViewReusesRendererAndResetsScrollOnSelection() async throws {
-    try requireUITests()
     let firstApp = makeTestApp(name: "First app", version: "1", remoteVersion: "2")
     let secondApp = makeTestApp(name: "Second app", version: "3", remoteVersion: "4")
     let short = ReleaseNotesContent(string: "Short release notes")
@@ -237,14 +130,8 @@ final class ReleaseNotesWebViewTest: XCTestCase {
         .joined(separator: "\n"))
     let host = NSHostingView(
       rootView: ReleaseNotesDetailSurface(app: firstApp, contentState: .text(long)))
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 480, height: 280),
-      styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    window.contentView = host
+    let window = offscreenTestWindow(host, width: 480, height: 280)
     defer { window.close() }
-    window.orderFront(nil)
-    host.layoutSubtreeIfNeeded()
     let web = try XCTUnwrap(host.descendant(of: WKWebView.self))
     try await waitForWebContent(web, containing: "Long release notes")
     _ = try await web.evaluateJavaScript("window.scrollTo(0, document.body.scrollHeight)")
@@ -298,6 +185,84 @@ final class ReleaseNotesWebViewTest: XCTestCase {
       try await web.evaluateJavaScript(
         "document.documentElement.scrollWidth > window.innerWidth") as? Bool
     XCTAssertEqual(overflow, false)
+  }
+}
+
+final class ReleaseNotesWebViewTest: XCTestCase {
+  @MainActor
+  func testReleaseNotesBackgroundDoesNotFlashWhileLoading() async throws {
+    try requireUITests()
+    let app = makeTestApp(name: "First paint", version: "1")
+    for dark in [true, false] {
+      let host = NSHostingView(
+        rootView: AnyView(Color(nsColor: .textBackgroundColor)))
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
+        styleMask: [.titled], backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+      window.contentView = host
+      defer { window.close() }
+      window.orderFront(nil)
+      host.layoutSubtreeIfNeeded()
+      let shareable = try await SCShareableContent.currentProcess
+      let capturedWindow = try XCTUnwrap(
+        shareable.windows.first { $0.windowID == window.windowNumber })
+      let configuration = SCStreamConfiguration()
+      configuration.width = 480
+      configuration.height = Int(window.frame.height)
+      configuration.minimumFrameInterval = CMTime(value: 1, timescale: 120)
+      configuration.pixelFormat = kCVPixelFormatType_32BGRA
+      configuration.showsCursor = false
+      let frames = ReleaseNotesBackgroundFrames()
+      let stream = SCStream(
+        filter: SCContentFilter(desktopIndependentWindow: capturedWindow),
+        configuration: configuration, delegate: nil)
+      try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: .main)
+      try await stream.startCapture()
+      do {
+        for _ in 0..<100 where frames.brightness.isEmpty {
+          try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(frames.brightness.isEmpty, "Capture must start before loading the page")
+        // Mount fresh renderers after capture starts. Pre-mounting a hidden
+        // WebView warms WebKit and misses the actual cold-start transition.
+        for index in 0..<6 {
+          let text = "Release notes selection \(index)"
+          host.rootView = AnyView(
+            ReleaseNotesDetailSurface(
+              app: app, contentState: .text(ReleaseNotesContent(string: text))
+            )
+            .id(index / 2))
+          host.layoutSubtreeIfNeeded()
+          let web = try XCTUnwrap(host.descendant(of: WKWebView.self))
+          try await waitForWebContent(web, containing: text)
+          try await Task.sleep(for: .milliseconds(100))
+        }
+        // WebKit's content process can receive appearance changes after the
+        // native host. Model that interval explicitly: the page must not paint
+        // an opposite-scheme rectangle over the native detail background.
+        let web = try XCTUnwrap(host.descendant(of: WKWebView.self))
+        _ = try await web.evaluateJavaScript(
+          "document.documentElement.style.colorScheme = '\(dark ? "light" : "dark")'")
+        _ = try await web.takeSnapshot(configuration: nil)
+        try await Task.sleep(for: .milliseconds(100))
+        try await stream.stopCapture()
+      } catch {
+        try? await stream.stopCapture()
+        throw error
+      }
+      XCTAssertGreaterThan(frames.brightness.count, 3, "Capture must include the page transitions")
+      if dark {
+        XCTAssertLessThan(
+          frames.brightness.max() ?? 1, 0.3,
+          "The dark release-notes background must never flash white, including its first paint")
+      } else {
+        XCTAssertGreaterThan(
+          frames.brightness.min() ?? 0, 0.85,
+          "The light release-notes background must remain light while pages load")
+      }
+    }
   }
 
   @MainActor
@@ -387,20 +352,6 @@ final class ReleaseNotesWebViewTest: XCTestCase {
     }
     try await Task.sleep(for: .milliseconds(300))
     return positions
-  }
-
-  @MainActor
-  private func waitForWebContent(_ web: WKWebView, containing text: String) async throws {
-    let deadline = Date(timeIntervalSinceNow: 10)
-    while Date() < deadline {
-      if let body = try? await web.evaluateJavaScript("document.body.innerText") as? String,
-        body.contains(text), !web.isLoading
-      {
-        return
-      }
-      try await Task.sleep(for: .milliseconds(50))
-    }
-    XCTFail("WebKit did not render expected content: \(text)")
   }
 }
 

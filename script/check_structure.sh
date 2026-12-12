@@ -77,7 +77,7 @@ domain_sources=()
 while IFS= read -r source; do domain_sources+=("$source"); done < <(rg --files Latest/Domain -g '*.swift')
 mkdir -p build/DomainModuleCache
 xcrun swiftc -typecheck -parse-as-library -module-name LatestDomain \
-  -swift-version 6 -strict-concurrency=complete -target "$(uname -m)-apple-macos26.0" \
+  -swift-version 6 -strict-concurrency=complete -target "$(uname -m)-apple-macos27.0" \
   -module-cache-path "$ROOT_DIR/build/DomainModuleCache" "${domain_sources[@]}"
 
 if rg -n '\b(UpdateQueue|UpdateOperation)\b' Latest/Features Latest/App; then

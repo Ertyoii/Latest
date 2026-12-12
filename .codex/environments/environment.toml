@@ -11,6 +11,11 @@ icon = "run"
 command = "./script/build_and_run.sh"
 
 [[actions]]
+name = "Tests (Background)"
+icon = "run"
+command = "./script/test.sh --background"
+
+[[actions]]
 name = "Tests (Foreground)"
 icon = "run"
 command = "./script/test.sh --ui"

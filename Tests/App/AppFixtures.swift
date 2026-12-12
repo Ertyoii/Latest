@@ -80,6 +80,18 @@ enum LocalUATFixture {
   }
 }
 
+@MainActor
+func offscreenTestWindow(_ view: NSView, width: CGFloat, height: CGFloat) -> NSWindow {
+  let window = NSWindow(
+    contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+    styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+  window.isReleasedWhenClosed = false
+  window.contentView = view
+  view.layoutSubtreeIfNeeded()
+  XCTAssertFalse(window.isVisible)
+  return window
+}
+
 /// Use the real SwiftUI scene, including its toolbar and native window geometry.
 /// Each fixture owns an isolated model and never starts live discovery.
 @MainActor
@@ -141,9 +153,14 @@ func activateTestWindow(_ window: NSWindow) async throws {
   try requireUITests()
   NSApp.setActivationPolicy(.regular)
   window.makeKeyAndOrderFront(nil)
-  // XCTest launches the host in the background. Request the explicit UI
-  // launch through LaunchServices; self-activation alone may be declined.
-  if !NSApp.isActive {
+  // LaunchServices can activate the user's installed copy when it shares
+  // the test host's bundle identifier. In that case target only this process.
+  let otherInstance =
+    Bundle.main.bundleIdentifier.map { identifier in
+      NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+        .contains { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+    } ?? false
+  if !NSApp.isActive && !otherInstance {
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.activates = true
     configuration.addsToRecentItems = false
@@ -152,10 +169,9 @@ func activateTestWindow(_ window: NSWindow) async throws {
       at: Bundle.main.bundleURL, configuration: configuration)
     XCTAssertEqual(application.processIdentifier, ProcessInfo.processInfo.processIdentifier)
   }
+  if !NSApp.isActive { NSApp.activate() }
   let deadline = ContinuousClock.now + .seconds(5)
   repeat {
-    NSApp.activate()
-    window.makeKeyAndOrderFront(nil)
     if NSApp.isActive && window.isKeyWindow {
       try await Task.sleep(for: .milliseconds(20))
       if NSApp.isActive && window.isKeyWindow { return }

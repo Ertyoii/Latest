@@ -33,3 +33,6 @@ Latest.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/*
 
 # Generated editor configuration includes machine-specific paths.
 /buildServer.json
+
+# Python test and script caches
+__pycache__/

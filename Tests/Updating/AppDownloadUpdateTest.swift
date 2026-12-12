@@ -160,7 +160,7 @@ final class AppDownloadUpdateTest: XCTestCase {
       "version": "2.0.0", "url": "https://example.com/arm64.dmg",
       "sha256": String(repeating: "a", count: 64), "artifacts": [["app": ["Example.app"]]],
       "variations": [
-        "tahoe": [
+        "golden_gate": [
           "url": "https://example.com/intel.dmg", "sha256": String(repeating: "b", count: 64),
         ]
       ],
@@ -170,16 +170,16 @@ final class AppDownloadUpdateTest: XCTestCase {
         data: JSONSerialization.data(withJSONObject: record),
         source: .homebrew("example"), platform: platform)
     }
-    XCTAssertEqual(try release("arm64_tahoe").url.lastPathComponent, "arm64.dmg")
-    XCTAssertEqual(try release("tahoe").url.lastPathComponent, "intel.dmg")
-    XCTAssertEqual(try release("tahoe").sha256, String(repeating: "b", count: 64))
+    XCTAssertEqual(try release("arm64_golden_gate").url.lastPathComponent, "arm64.dmg")
+    XCTAssertEqual(try release("golden_gate").url.lastPathComponent, "intel.dmg")
+    XCTAssertEqual(try release("golden_gate").sha256, String(repeating: "b", count: 64))
     record["artifacts"] = [["pkg": ["Installer.pkg"]]]
-    XCTAssertThrowsError(try release("arm64_tahoe"))
+    XCTAssertThrowsError(try release("arm64_golden_gate"))
     record["artifacts"] = [["app": ["../Other.app"]]]
-    XCTAssertThrowsError(try release("arm64_tahoe"))
+    XCTAssertThrowsError(try release("arm64_golden_gate"))
     record["artifacts"] = [["app": ["Example.app"]]]
     record["url"] = "http://example.com/update.dmg"
-    XCTAssertThrowsError(try release("arm64_tahoe"))
+    XCTAssertThrowsError(try release("arm64_golden_gate"))
   }
 
   func testDownloadChecksumRejectsModifiedArchiveAndReplacementRestoresOriginalOnFailure() throws {

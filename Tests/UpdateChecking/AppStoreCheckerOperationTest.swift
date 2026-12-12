@@ -399,7 +399,6 @@ class AppStoreCheckerOperationTest: XCTestCase {
 
   @MainActor
   func testDownloadCanBeDeletedBeforeMainActorHandlesRemoval() async throws {
-    try XCTSkipUnless(AppStoreUpdateOperation.requiresManualInstallation)
     let directory = temporaryAppURL()
     let folder = directory.appendingPathComponent("123")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

@@ -11,14 +11,6 @@ final class ToolbarInteractionTest: XCTestCase {
   @MainActor
   func testToolbarScanBecomesVisibleLinearProgressAndClearsOnCompletion() async throws {
     try requireUITests()
-    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent()
-    let set =
-      (try? String(
-        contentsOf: root.appendingPathComponent("build/sidebar-control-capture-set"),
-        encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "current"
-    let output = root.appendingPathComponent("build/toolbar-control-\(set)")
-    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
     for dark in [false, true] {
       let environment = AppEnvironment.localUATFixture(
         settings: try isolatedAppListSettings(for: self))
@@ -27,8 +19,6 @@ final class ToolbarInteractionTest: XCTestCase {
       let window = try await makeLatestTestWindow(
         environment: environment, dark: dark, testCase: self)
       defer { window.close() }
-      let sidebar = try SidebarInputFixture(window: window, model: environment.updatesListViewModel)
-      try await sidebar.activate()
       let web = try XCTUnwrap(window.contentView?.descendant(of: WKWebView.self))
       try await waitForWebPaint(web)
       var captures: [String: NSBitmapImageRep] = [:]
@@ -49,14 +39,14 @@ final class ToolbarInteractionTest: XCTestCase {
         try await Task.sleep(for: .milliseconds(350))
         window.layoutIfNeeded()
         let bitmap = try await settledWindowBitmap(window)
+        if dark && state == "idle" {
+          try assertToolbarTitle(in: bitmap, window: window)
+        }
         let toolbar = try XCTUnwrap(
           bitmap.cgImage?.cropping(
             to: CGRect(
               x: bitmap.pixelsWide - 440, y: 0, width: 440, height: 110)))
         let crop = NSBitmapImageRep(cgImage: toolbar)
-        let name = "\(dark ? "dark" : "light")-\(state)"
-        try XCTUnwrap(crop.representation(using: .png, properties: [:])).write(
-          to: output.appendingPathComponent("\(name).png"))
         captures[state] = crop
       }
       func difference(_ first: String, _ second: String, x: Int, y: Int) throws -> CGFloat {
@@ -98,21 +88,7 @@ final class ToolbarInteractionTest: XCTestCase {
   }
 
   @MainActor
-  func testToolbarTitleIsVisibleInHostedMainWindow() async throws {
-    try requireUITests()
-    let environment = AppEnvironment.localUATFixture(
-      settings: try isolatedAppListSettings(for: self))
-    let window = try await makeLatestTestWindow(
-      environment: environment, dark: true, testCase: self)
-    let host = try XCTUnwrap(window.contentView)
-    defer { window.close() }
-    window.layoutIfNeeded()
-    host.layoutSubtreeIfNeeded()
-    try await Task.sleep(for: .milliseconds(150))
-    window.layoutIfNeeded()
-    host.layoutSubtreeIfNeeded()
-
-    let bitmap = try await captureWindowBitmap(window)
+  private func assertToolbarTitle(in bitmap: NSBitmapImageRep, window: NSWindow) throws {
     let scale = CGFloat(bitmap.pixelsWide) / window.frame.width
     let titleStart = VisualMetrics.sidebarIdealWidth + VisualMetrics.detailHeaderHorizontalPadding
     let titleRegion = NSRect(x: titleStart - 4, y: 14, width: 100, height: 26)
@@ -150,50 +126,9 @@ final class ToolbarInteractionTest: XCTestCase {
       defer { window.close() }
       try await Task.sleep(for: .milliseconds(100))
       host.layoutSubtreeIfNeeded()
-      let down = try XCTUnwrap(
-        NSEvent.mouseEvent(
-          with: .leftMouseDown,
-          location: NSPoint(x: 80, y: 40), modifierFlags: [],
-          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-          context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-      let up = try XCTUnwrap(
-        NSEvent.mouseEvent(
-          with: .leftMouseUp,
-          location: down.locationInWindow, modifierFlags: [], timestamp: down.timestamp + 0.05,
-          windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1,
-          pressure: 0))
-      NSApp.postEvent(up, atStart: false)
-      window.sendEvent(down)
+      try clickTestWindow(window, at: NSPoint(x: 80, y: 40))
       try await Task.sleep(for: .milliseconds(50))
       XCTAssertEqual(calls, enabled ? 1 : 0)
     }
-  }
-
-  @MainActor
-  func testToolbarReloadRoutesThroughAppCommands() {
-    let updateChecking = UpdateCheckingCommandSpy()
-    let commands = AppCommands(
-      updateCheckingService: updateChecking,
-      updatesListViewModel: UpdatesListViewModel(),
-      searchFocusController: SearchFocusController()
-    )
-
-    commands.reload()
-
-    XCTAssertEqual(updateChecking.checkForUpdatesCount, 1)
-  }
-}
-
-@MainActor
-private final class UpdateCheckingCommandSpy: UpdateCheckingCommandHandling {
-  private(set) var checkForUpdatesCount = 0
-  private(set) var updateAllCount = 0
-
-  func checkForUpdates() {
-    checkForUpdatesCount += 1
-  }
-
-  func updateAll() {
-    updateAllCount += 1
   }
 }

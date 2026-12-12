@@ -22,7 +22,6 @@
         "name": "Latest Tests"
       },
       "skippedTests": [
-        "ComponentAppearanceTest",
         "MainWindowAppearanceTest",
         "SidebarInteractionTest",
         "SidebarAppearanceTest",

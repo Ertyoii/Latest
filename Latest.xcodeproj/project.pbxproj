@@ -20,7 +20,6 @@
 		25A1BCDAA5BD3818563DE261 /* UpdateCheckDiscoveryTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 316F6CDB398544F2C17DC0DA /* UpdateCheckDiscoveryTest.swift */; };
 		2D20825DE407E0E0AA3C22D4 /* VersionSanitizationTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50FEB87E2B1BE67E006FB75D /* VersionSanitizationTest.swift */; };
 		359B09E0670C261A67DB57FB /* MainActorAsyncStreamRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5097354F2798D17E00FFE809 /* MainActorAsyncStreamRegistry.swift */; };
-		4609A5270CE86FEDE92C8A70 /* AppearanceFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61EFA94EB116A76D0A926BF5 /* AppearanceFixtures.swift */; };
 		4C5E0BE184A7D9369BAA750D /* Version.swift in Sources */ = {isa = PBXBuildFile; fileRef = 509512101FF362A1003D2D7F /* Version.swift */; };
 		4D92879B3CB5E97B0C58D152 /* AppListSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 507375562789AB0300F371D8 /* AppListSnapshot.swift */; };
 		4E11C49C4BE60DDE76E06767 /* ModelFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = 843BF790E40A841BAE9F49BC /* ModelFixtures.swift */; };
@@ -156,7 +155,6 @@
 		9993DDB28E83878A01428132 /* ToolbarInteractionTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D3D8AA5F15A9A08B687063B /* ToolbarInteractionTest.swift */; };
 		9E9D4B8302BD60AD73F9F5E8 /* AppListSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50737558278B0A7400F371D8 /* AppListSettings.swift */; };
 		9F6D114FCC34FD29C547CC3A /* InstallHelperInteractionTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC32934D27C9A1E207B84105 /* InstallHelperInteractionTest.swift */; };
-		9F81C345F61158D46F010816 /* ComponentAppearanceTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A873D313BACF2FD42FD97A5 /* ComponentAppearanceTest.swift */; };
 		A03100000000000000000002 /* InstalledAppVersion.swift in Sources */ = {isa = PBXBuildFile; fileRef = A03100000000000000000001 /* InstalledAppVersion.swift */; };
 		A03100000000000000000004 /* AppDownloadSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = A03100000000000000000003 /* AppDownloadSource.swift */; };
 		A03100000000000000000006 /* AppDownloadUpdateOperation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A03100000000000000000005 /* AppDownloadUpdateOperation.swift */; };
@@ -472,7 +470,6 @@
 		5D3D8AA5F15A9A08B687063B /* ToolbarInteractionTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolbarInteractionTest.swift; sourceTree = "<group>"; };
 		5FE775F6E1202B8843CE5BC5 /* ApplicationAppearanceTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApplicationAppearanceTest.swift; sourceTree = "<group>"; };
 		61302AFC0E5ACDAF9CD960DF /* SidebarInputFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarInputFixture.swift; sourceTree = "<group>"; };
-		61EFA94EB116A76D0A926BF5 /* AppearanceFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceFixtures.swift; sourceTree = "<group>"; };
 		628D0736E12A5A96F6447B98 /* ReleaseNotesDetailViewModelTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReleaseNotesDetailViewModelTest.swift; sourceTree = "<group>"; };
 		66A1D5442BE91F0FB0A039CB /* UpdateProgressTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateProgressTest.swift; sourceTree = "<group>"; };
 		6CC32A1D8DEA423388F22C29 /* LatestReleaseNotes.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = LatestReleaseNotes.json; sourceTree = "<group>"; };
@@ -484,7 +481,6 @@
 		7D0800BCF76F4DFA96007B2F /* SidebarLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarLayout.swift; sourceTree = "<group>"; };
 		7FF1FE8305D9274EA12CFDF7 /* UpdateCheckSchedulingTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateCheckSchedulingTest.swift; sourceTree = "<group>"; };
 		843BF790E40A841BAE9F49BC /* ModelFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelFixtures.swift; sourceTree = "<group>"; };
-		8A873D313BACF2FD42FD97A5 /* ComponentAppearanceTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComponentAppearanceTest.swift; sourceTree = "<group>"; };
 		8F7D497DE3A7D3B325C635EA /* ChromeReleaseNotesExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromeReleaseNotesExtractor.swift; sourceTree = "<group>"; };
 		903BBFF6BD25262BCF8BE89A /* ReleaseNotesTextNormalization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReleaseNotesTextNormalization.swift; sourceTree = "<group>"; };
 		98B1BB9E84D3147454AC01A6 /* MainWindowAppearanceTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowAppearanceTest.swift; sourceTree = "<group>"; };
@@ -1023,9 +1019,7 @@
 		52E200012FE1000000000001 /* App */ = {
 			isa = PBXGroup;
 			children = (
-				61EFA94EB116A76D0A926BF5 /* AppearanceFixtures.swift */,
 				59863A8B8C0F5456263CB382 /* ApplicationLifecycleTest.swift */,
-				8A873D313BACF2FD42FD97A5 /* ComponentAppearanceTest.swift */,
 				98B1BB9E84D3147454AC01A6 /* MainWindowAppearanceTest.swift */,
 				07D1435C388987B25D471273 /* WindowCaptureSupport.swift */,
 				53D000022FF0000000000001 /* AppFixtures.swift */,
@@ -1454,9 +1448,7 @@
 				D5D82150791C25B56684E72B /* AppUpdatingBoundaryTest.swift in Sources */,
 				A7434665EBA9AD846BBDCFA4 /* UpdateCheckSchedulingTest.swift in Sources */,
 				25A1BCDAA5BD3818563DE261 /* UpdateCheckDiscoveryTest.swift in Sources */,
-				4609A5270CE86FEDE92C8A70 /* AppearanceFixtures.swift in Sources */,
 				17946A50CF7CB8444E0CCACA /* ApplicationLifecycleTest.swift in Sources */,
-				9F81C345F61158D46F010816 /* ComponentAppearanceTest.swift in Sources */,
 				ADFC740067ED3581E329114F /* MainWindowAppearanceTest.swift in Sources */,
 				E92CE522C9A55B44944704E1 /* WindowCaptureSupport.swift in Sources */,
 				7C543CC34A7F1C427C35B3DD /* AppPerformanceTest.swift in Sources */,
@@ -1704,7 +1696,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = macosx;
@@ -1768,7 +1760,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				SDKROOT = macosx;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -1808,7 +1800,7 @@
 					"@executable_path/../Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.102;
+				MARKETING_VERSION = 0.103;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.max-langer.Latest.dev";
 				PRODUCT_MODULE_NAME = Latest;
 				PRODUCT_NAME = "Latest Dev";
@@ -1851,7 +1843,7 @@
 					"@executable_path/../Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.102;
+				MARKETING_VERSION = 0.103;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.max-langer.Latest.dev";
 				PRODUCT_MODULE_NAME = Latest;
 				PRODUCT_NAME = "Latest Dev";
@@ -1881,7 +1873,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_OUTPUT_FORMAT = binary;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.max-langer.latest.UpdateInstaller";
@@ -1914,7 +1906,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_OUTPUT_FORMAT = binary;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
 				MTL_FAST_MATH = YES;
 				OTHER_CODE_SIGN_FLAGS = "--identifier com.max-langer.latest.UpdateInstaller";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.max-langer.latest.UpdateInstaller";
