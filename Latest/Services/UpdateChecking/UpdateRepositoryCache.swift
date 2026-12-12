@@ -43,6 +43,20 @@ final class UpdateRepositoryCache: Sendable {
     return try? Data(contentsOf: cacheURL)
   }
 
+  func refreshRequest(for url: URL, staleData: Data?) -> URLRequest {
+    // macOS may evict the cache file while its validators survive in preferences.
+    // A 304 is useful only when we still have a usable copy of the response.
+    guard staleData != nil else {
+      return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+    }
+    var request = URLRequest(
+      url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 20)
+    let validators = self.validators
+    request.setValue(validators.eTag, forHTTPHeaderField: "If-None-Match")
+    request.setValue(validators.lastModified, forHTTPHeaderField: "If-Modified-Since")
+    return request
+  }
+
   func store(_ data: Data, response: HTTPURLResponse? = nil) {
     guard let cacheURL else { return }
 

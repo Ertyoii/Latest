@@ -109,6 +109,12 @@ enum ReleaseNotesSourceCatalog {
     releaseNotes(forKey: normalizedKey(token), version: version)
   }
 
+  /// Resolving a missing catalog entry can open Electron configuration files.
+  @concurrent
+  static func releaseNotes(for app: App) async -> App.Update.ReleaseNotes? {
+    releaseNotes(for: app.bundle, remoteVersion: app.releaseNotesVersion, allowNameFallback: false)
+  }
+
   static func releaseNotes(
     for bundle: App.Bundle,
     remoteVersion: Version,

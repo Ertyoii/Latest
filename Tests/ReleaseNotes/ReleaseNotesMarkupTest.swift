@@ -667,6 +667,18 @@ final class ReleaseNotesMarkupTest: XCTestCase {
       ).get())
   }
 
+  func testReleaseNotesTextChecksControlBytesAndLocalizedWordThreshold() {
+    let plain = String(repeating: "Update\t1.2.3\r\n", count: 10)
+    XCTAssertFalse(ReleaseNotesMarkup.looksLikeBinaryOrMojibakeText(plain))
+    for control in ["\u{0}", "\u{1f}", "\u{7f}"] {
+      XCTAssertTrue(ReleaseNotesMarkup.looksLikeBinaryOrMojibakeText(plain + control))
+    }
+    let accented = String(repeating: "é", count: 60)
+    let sevenWords = accented + " One two three four five six seven"
+    XCTAssertTrue(ReleaseNotesMarkup.looksLikeBinaryOrMojibakeText(sevenWords))
+    XCTAssertFalse(ReleaseNotesMarkup.looksLikeBinaryOrMojibakeText(sevenWords + " eight"))
+  }
+
   func testReleaseNotesMarkupKeepsShortControlTextBelowMojibakeThreshold() {
     let shortControlText = String(repeating: "\u{1}", count: 20)
 

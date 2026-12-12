@@ -85,9 +85,11 @@ final class ReleaseNotesDetailViewModel: ObservableObject {
     let catalogRevision = ReleaseNotesSourceCatalog.revision
     guard self.app !== app || catalogRevision != selectionCatalogRevision else { return }
     selectionCatalogRevision = catalogRevision
+    // Rediscovery can change the bundle's Electron feed at the same path and version.
+    if let app, app.releaseNotes == nil, self.app?.bundle !== app.bundle { displayedKey = nil }
     if self.app !== app { self.app = app }
     let nextKey =
-      waitForSelectionToSettle ? nil : app.map { ReleaseNotesCacheKey(app: $0).stableIdentifier }
+      waitForSelectionToSettle ? nil : app.map { ReleaseNotesCacheKey(app: $0).selectionIdentifier }
     // Presentation-only refreshes keep an equivalent request in flight. A
     // pending keyboard selection still needs cancellation when a click returns
     // to the notes already on screen.
@@ -129,9 +131,13 @@ final class ReleaseNotesDetailViewModel: ObservableObject {
     // App metadata is immutable. Hash embedded notes only after keyboard
     // selection settles, rather than doing work proportional to every passed
     // changelog's size on the main thread.
-    let nextKey = key ?? ReleaseNotesCacheKey(app: app).stableIdentifier
+    let nextKey = key ?? ReleaseNotesCacheKey(app: app).selectionIdentifier
     guard nextKey != displayedKey else { return }
     displayedKey = nextKey
+    if app.error != nil {
+      // The background catalog lookup can still recover notes for a failed update check.
+      contentState = .message(ReleaseNotesMessage(error: LatestError.releaseNotesUnavailable))
+    }
     loadingTask = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(200))
       guard !Task.isCancelled,

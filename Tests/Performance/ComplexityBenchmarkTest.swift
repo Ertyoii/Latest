@@ -48,9 +48,21 @@ final class ComplexityBenchmarkTest: XCTestCase {
     defaults.set(Date.timeIntervalSinceReferenceDate - 7_200, forKey: "repository.updated")
     XCTAssertNil(cache.cachedData())
     XCTAssertEqual(cache.cachedData(allowExpired: true), payload)
+    let url = try XCTUnwrap(response.url)
+    let conditional = cache.refreshRequest(
+      for: url, staleData: cache.cachedData(allowExpired: true))
+    XCTAssertEqual(conditional.value(forHTTPHeaderField: "If-None-Match"), "\"catalog-v2\"")
+    XCTAssertEqual(
+      conditional.value(forHTTPHeaderField: "If-Modified-Since"), "Wed, 01 Jul 2026 12:00:00 GMT")
 
     cache.markFresh()
     XCTAssertEqual(cache.cachedData(), payload)
+
+    try FileManager.default.removeItem(at: cacheURL)
+    let reload = cache.refreshRequest(for: url, staleData: cache.cachedData(allowExpired: true))
+    XCTAssertEqual(reload.cachePolicy, .reloadIgnoringLocalCacheData)
+    XCTAssertNil(reload.value(forHTTPHeaderField: "If-None-Match"))
+    XCTAssertNil(reload.value(forHTTPHeaderField: "If-Modified-Since"))
 
     cache.invalidate()
     XCTAssertNil(cache.cachedData(allowExpired: true), "Rejected data must not remain a fallback")

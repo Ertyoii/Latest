@@ -212,12 +212,22 @@ struct URLSessionReleaseNotesHTTPDataLoader: ReleaseNotesHTTPDataLoading {
     if response.expectedContentLength > 0 {
       data.reserveCapacity(min(Int(response.expectedContentLength), maximumResponseSize))
     }
+    // Appending each byte directly to Data is expensive on large changelogs.
+    // Bound the staging buffer and enforce the limit even without Content-Length.
+    let chunkSize = 16 * 1_024
+    var chunk = [UInt8]()
+    chunk.reserveCapacity(chunkSize)
     for try await byte in bytes {
-      guard data.count < maximumResponseSize else {
+      guard data.count + chunk.count < maximumResponseSize else {
         throw ReleaseNotesFetchError.oversized
       }
-      data.append(byte)
+      chunk.append(byte)
+      if chunk.count == chunkSize {
+        data.append(contentsOf: chunk)
+        chunk.removeAll(keepingCapacity: true)
+      }
     }
+    data.append(contentsOf: chunk)
     return ReleaseNotesFetchResponse(data: data, response: response)
   }
 }

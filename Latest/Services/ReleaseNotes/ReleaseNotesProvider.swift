@@ -78,64 +78,54 @@ class ReleaseNotesProvider {
           )))
       return
     }
-    let catalog = ReleaseNotesSourceCatalog.releaseNotes(
-      for: app.bundle, remoteVersion: app.releaseNotesVersion, allowNameFallback: false)
-    // A self-updated payload can be newer than the remote installer metadata.
-    let localIsNewer =
-      app.remoteVersion.map {
-        app.version.comparisonForUpdate(to: $0) == .newer
-      } ?? false
-    guard let primary = localIsNewer ? catalog : (app.releaseNotes ?? catalog) else {
-      completion(.failure(LatestError.releaseNotesUnavailable))
-      return
-    }
-
     let cacheKey = ReleaseNotesCacheKey(app: app)
-    if let releaseNotes = self.cache.object(forKey: cacheKey)?.value,
-      releaseNotes.quality == .genuine,
-      !Self.isEffectivelyEmpty(releaseNotes.content)
-    {
-      completion(.success(releaseNotes))
+    // A new scan can change the source on disk without changing the version or path.
+    if let hit = cache.object(forKey: cacheKey), hit.app === app {
+      completion(.success(hit.value))
       return
-    }
-
-    let finish: ResolvedCompletion = { releaseNotes in
-      let releaseNotes = Self.validated(releaseNotes)
-      // Fallbacks must be retried when their source recovers. The fetch caches
-      // already bound retries; only genuine notes belong in the rendered cache.
-      if case .success(let resolved) = releaseNotes, resolved.quality == .genuine {
-        self.cache.setObject(
-          ResolvedReleaseNotesBox(resolved),
-          forKey: cacheKey,
-          cost: resolved.content.length * 2
-        )
-        let payload = ReleaseNotesPersistentCache.payload(from: resolved)
-        Task {
-          await self.persistentCache.store(payload, forKey: cacheKey.stableIdentifier)
-        }
-      }
-
-      /// Release notes may be returned late or updated while another app was already requested. Don't forward this update, just cache in case of success.
-      guard self.isCurrentRequest(requestID) else { return }
-
-      completion(releaseNotes)
     }
 
     currentReleaseNotesTask = Task { [weak self] in
-      guard let self else { return }
-      if let payload = await self.persistentCache.payload(forKey: cacheKey.stableIdentifier),
+      guard !Task.isCancelled else { return }
+      let catalog = await ReleaseNotesSourceCatalog.releaseNotes(for: app)
+      guard let self, !Task.isCancelled, self.isCurrentRequest(requestID) else { return }
+      // A self-updated payload can be newer than the remote installer metadata.
+      let localIsNewer =
+        app.remoteVersion.map {
+          app.version.comparisonForUpdate(to: $0) == .newer
+        } ?? false
+      guard let primary = localIsNewer ? catalog : (app.releaseNotes ?? catalog) else {
+        completion(.failure(LatestError.releaseNotesUnavailable))
+        return
+      }
+
+      let diskKey = cacheKey.persistentIdentifier(catalog: catalog)
+      let payload = await self.persistentCache.payload(forKey: diskKey)
+      guard !Task.isCancelled, self.isCurrentRequest(requestID) else { return }
+      if let payload,
         let resolved = ReleaseNotesPersistentCache.resolvedReleaseNotes(from: payload),
         resolved.quality == .genuine, !Self.isEffectivelyEmpty(resolved.content)
       {
-        guard !Task.isCancelled, self.isCurrentRequest(requestID) else { return }
         self.cache.setObject(
-          ResolvedReleaseNotesBox(resolved), forKey: cacheKey, cost: resolved.content.length * 2)
+          ResolvedReleaseNotesBox(resolved, for: app), forKey: cacheKey,
+          cost: resolved.content.length * 2)
         completion(.success(resolved))
         return
       }
 
-      guard !Task.isCancelled, self.isCurrentRequest(requestID) else { return }
-      self.loadReleaseNotes(primary, fallback: catalog, for: app, with: finish)
+      self.loadReleaseNotes(primary, fallback: catalog, for: app) { result in
+        guard self.isCurrentRequest(requestID) else { return }
+        let result = Self.validated(result)
+        // Retry degraded fallbacks when their source recovers.
+        if case .success(let resolved) = result, resolved.quality == .genuine {
+          self.cache.setObject(
+            ResolvedReleaseNotesBox(resolved, for: app), forKey: cacheKey,
+            cost: resolved.content.length * 2)
+          let payload = ReleaseNotesPersistentCache.payload(from: resolved)
+          Task { await self.persistentCache.store(payload, forKey: diskKey) }
+        }
+        completion(result)
+      }
     }
   }
 
@@ -223,7 +213,7 @@ class ReleaseNotesProvider {
       currentReleaseNotesTask = Task { [weak self] in
         guard let self else { return }
         let releaseNotes = await self.githubReleaseNotes(
-          from: apiURL, relevantVersion: relevantVersion,
+          from: apiURL, relevantVersion: relevantVersion ?? app.releaseNotesVersion.buildNumber,
           fallbackHTML: fallbackHTML)
         guard !Task.isCancelled else { return }
         completion(releaseNotes)
@@ -342,68 +332,46 @@ class ReleaseNotesProvider {
     relevantVersion: String?,
     fallbackHTML: String?
   ) async -> Result<ResolvedReleaseNotes, Error> {
+    let latest = url.path.hasSuffix("/releases/latest")
+    var pageSource: URL? = latest ? nil : url
+    var failure: Error = LatestError.releaseNotesUnavailable
     do {
       let data = try await Self.fetchGitHubReleaseData(from: url)
       let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
+      if latest {
+        guard release.matches(version: relevantVersion), let tag = release.tagName else {
+          throw GitHubReleaseFetchError.notFound
+        }
+        // Even the HTML fallback must be pinned to the verified tag.
+        pageSource = url.deletingLastPathComponent().appending(component: "tags").appending(
+          component: tag)
+      }
       if let releaseNotes = await Self.githubReleaseNotes(
         fromBody: release.body,
         title: release.name,
-        baseURL: Self.githubReleaseWebURL(fromAPIURL: url),
+        baseURL: pageSource.flatMap(Self.githubReleaseWebURL(fromAPIURL:)),
         relevantVersion: relevantVersion
       ) {
         return .success(releaseNotes)
       }
-
-      if let releaseNotes = await Self.githubReleasePageNotes(
-        fromAPIURL: url, relevantVersion: relevantVersion)
-      {
-        return .success(releaseNotes)
-      }
-
-      if let fallbackHTML {
-        releaseNotesLogger.info(
-          "Using fallback release notes HTML after GitHub release body was not useful for \(url.host ?? "unknown", privacy: .public)"
-        )
-        return await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
-          from: fallbackHTML,
-          baseURL: nil,
-          relevantVersion: relevantVersion
-        ).map {
-          ResolvedReleaseNotes(content: $0, quality: .degraded, provenance: .bundledFallback)
-        }
-      }
-      return .failure(LatestError.releaseNotesUnavailable)
     } catch GitHubReleaseFetchError.notFound {
-      if let fallbackHTML {
-        return await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
-          from: fallbackHTML,
-          baseURL: nil,
-          relevantVersion: relevantVersion
-        ).map {
-          ResolvedReleaseNotes(content: $0, quality: .degraded, provenance: .bundledFallback)
-        }
-      }
-      return .failure(LatestError.releaseNotesUnavailable)
+      pageSource = nil
     } catch {
-      if let releaseNotes = await Self.githubReleasePageNotes(
-        fromAPIURL: url, relevantVersion: relevantVersion)
-      {
-        return .success(releaseNotes)
-      }
+      failure = error
+    }
 
-      if let fallbackHTML {
-        releaseNotesLogger.info(
-          "Using fallback release notes HTML after GitHub release fetch failed for \(url.host ?? "unknown", privacy: .public)"
-        )
-        return await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
-          from: fallbackHTML,
-          baseURL: nil,
-          relevantVersion: relevantVersion
-        ).map {
-          ResolvedReleaseNotes(content: $0, quality: .degraded, provenance: .bundledFallback)
-        }
-      }
-      return .failure(error)
+    guard !Task.isCancelled else { return .failure(CancellationError()) }
+    if let pageSource,
+      let notes = await Self.githubReleasePageNotes(
+        fromAPIURL: pageSource, relevantVersion: relevantVersion)
+    {
+      return .success(notes)
+    }
+    guard let fallbackHTML else { return .failure(failure) }
+    return await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
+      from: fallbackHTML, baseURL: nil, relevantVersion: relevantVersion
+    ).map {
+      ResolvedReleaseNotes(content: $0, quality: .degraded, provenance: .bundledFallback)
     }
   }
 

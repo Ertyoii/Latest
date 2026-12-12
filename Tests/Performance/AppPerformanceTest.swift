@@ -194,7 +194,10 @@ final class AppPerformanceTest: XCTestCase {
               content: ReleaseNotesContent(string: "Cached notes for \(app.name)"),
               quality: .genuine, provenance: .changelog)
             let payload = ReleaseNotesPersistentCache.payload(from: resolved)
-            await cache.store(payload, forKey: ReleaseNotesCacheKey(app: app).stableIdentifier)
+            await cache.store(
+              payload,
+              forKey: ReleaseNotesCacheKey(app: app).persistentIdentifier(
+                catalog: await ReleaseNotesSourceCatalog.releaseNotes(for: app)))
           }
           seeded.fulfill()
         }

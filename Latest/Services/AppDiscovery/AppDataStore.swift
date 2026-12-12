@@ -25,8 +25,21 @@ final class AppDataStore: AppProviding, Sendable {
   private struct State: Sendable {
     var appsByIdentifier = [App.Bundle.Identifier: App]()
     var pendingCheckGeneration: Int?
+    var scheduledUpdate: Task<Void, Never>?
     var ignoredAppIdentifiers: Set<String>
     let preferences: Preferences
+
+    func listUpdate() -> AppListUpdate {
+      AppListUpdate(
+        apps: Array(appsByIdentifier.values), checkingGeneration: pendingCheckGeneration)
+    }
+
+    mutating func takeUpdate() -> AppListUpdate {
+      // An immediate publication includes all results awaiting the next throttle tick.
+      scheduledUpdate?.cancel()
+      scheduledUpdate = nil
+      return listUpdate()
+    }
 
     func app(for bundle: App.Bundle) -> App {
       if let previous = appsByIdentifier[bundle.identifier],
@@ -45,9 +58,6 @@ final class AppDataStore: AppProviding, Sendable {
   }
 
   private let state: Mutex<State>
-  private let scheduledUpdate = Mutex<DispatchWorkItem?>(nil)
-  private let schedulingQueue = DispatchQueue(label: "AppDataStoreUpdateSchedulingQueue")
-  private static let updateCoalescingInterval: TimeInterval = 0.15
   private static let ignoredAppsKey = "IgnoredAppsKey"
   @MainActor private let updateStreams = MainActorAsyncStreamRegistry<AppListUpdate>()
 
@@ -94,32 +104,30 @@ final class AppDataStore: AppProviding, Sendable {
         appsByIdentifier[bundle.identifier] = state.app(for: bundle)
       }
       state.appsByIdentifier = appsByIdentifier
+      // Promote a pending incremental update to the next UI turn.
+      scheduleUpdate(&state, immediately: true)
     }
-    // Publish local inventory on the next UI turn, even if provider checks are slow.
-    Task { @MainActor in publishCurrentApps() }
   }
 
   func set(appBundle bundle: App.Bundle) -> App {
-    let app = state.withLock { state in
+    state.withLock { state in
       let app = state.app(for: bundle)
       state.appsByIdentifier[app.identifier] = app
+      scheduleUpdate(&state)
       return app
     }
-    scheduleFilterUpdate()
-    return app
   }
 
   func set(_ update: Result<App.Update, Error>?, for bundle: App.Bundle) -> App {
-    let app = state.withLock { state in
+    state.withLock { state in
       let ignored =
         state.appsByIdentifier[bundle.identifier]?.isIgnored
         ?? state.ignoredAppIdentifiers.contains(bundle.bundleIdentifier)
       let app = App(bundle: bundle, update: update, isIgnored: ignored)
       state.appsByIdentifier[app.identifier] = app
+      scheduleUpdate(&state)
       return app
     }
-    scheduleFilterUpdate()
-    return app
   }
 
   /// A targeted post-install refresh can change metadata within an ongoing
@@ -127,7 +135,7 @@ final class AppDataStore: AppProviding, Sendable {
   func accept(
     _ update: Result<App.Update, Error>, for bundle: App.Bundle, afterInstall: Bool = false
   ) -> App? {
-    let app = state.withLock { state -> App? in
+    state.withLock { state -> App? in
       guard let current = state.appsByIdentifier[bundle.identifier],
         current.bundle.matchesMetadata(of: bundle)
       else { return nil }
@@ -140,10 +148,9 @@ final class AppDataStore: AppProviding, Sendable {
       }
       let app = App(bundle: bundle, update: update, isIgnored: current.isIgnored)
       state.appsByIdentifier[app.identifier] = app
+      scheduleUpdate(&state)
       return app
     }
-    if app != nil { scheduleFilterUpdate() }
-    return app
   }
 
   func setIgnoredState(_ ignored: Bool, for app: App) {
@@ -160,54 +167,43 @@ final class AppDataStore: AppProviding, Sendable {
       where current.bundleIdentifier == app.bundleIdentifier {
         state.appsByIdentifier[identifier] = current.with(ignoredState: ignored)
       }
+      scheduleUpdate(&state)
     }
-    scheduleFilterUpdate()
   }
 
   /// Publish discovery and status changes throughout the current scan.
   func beginUpdateCheck(generation: Int) {
-    state.withLock { $0.pendingCheckGeneration = generation }
-    scheduleFilterUpdate()
+    state.withLock { state in
+      state.pendingCheckGeneration = generation
+      scheduleUpdate(&state)
+    }
   }
 
   @MainActor func finishUpdateCheck(generation: Int) {
     let update = state.withLock { state -> AppListUpdate? in
       guard state.pendingCheckGeneration == generation else { return nil }
       state.pendingCheckGeneration = nil
-      return AppListUpdate(apps: Array(state.appsByIdentifier.values), checkingGeneration: nil)
+      return state.takeUpdate()
     }
     if let update { updateStreams.yield(update) }
   }
 
   @MainActor func updates() -> AsyncStream<AppListUpdate> {
-    updateStreams.stream(initialValue: listUpdate())
+    updateStreams.stream(initialValue: state.withLock { $0.listUpdate() })
   }
 
   @MainActor func publishCurrentApps() {
-    updateStreams.yield(listUpdate())
+    updateStreams.yield(state.withLock { $0.takeUpdate() })
   }
 
-  private func listUpdate() -> AppListUpdate {
-    state.withLock {
-      AppListUpdate(
-        apps: Array($0.appsByIdentifier.values), checkingGeneration: $0.pendingCheckGeneration)
-    }
-  }
-
-  private func scheduleFilterUpdate() {
-    scheduledUpdate.withLock { scheduled in
-      // Throttle rather than debounce: a steady stream of completions must not
-      // postpone discovery or incremental results indefinitely.
-      guard scheduled == nil else { return }
-      let work = DispatchWorkItem { [weak self] in
-        Task { @MainActor [weak self] in
-          guard let self else { return }
-          self.scheduledUpdate.withLock { $0 = nil }
-          self.publishCurrentApps()
-        }
-      }
-      scheduled = work
-      schedulingQueue.asyncAfter(deadline: .now() + Self.updateCoalescingInterval, execute: work)
+  private func scheduleUpdate(_ state: inout State, immediately: Bool = false) {
+    // Throttle a steady stream of results without delaying discovery or scan completion.
+    guard immediately || state.scheduledUpdate == nil else { return }
+    state.scheduledUpdate?.cancel()
+    state.scheduledUpdate = Task { @MainActor [weak self] in
+      if !immediately { try? await Task.sleep(for: .milliseconds(150)) }
+      guard !Task.isCancelled else { return }
+      self?.publishCurrentApps()
     }
   }
 }
