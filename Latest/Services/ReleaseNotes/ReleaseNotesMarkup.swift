@@ -19,19 +19,7 @@ enum ReleaseNotesMarkup {
   // pattern is a programming error; it must not silently disable extraction.
   // swiftlint:disable force_try
   enum Regexes {
-    static let omittedElements = try! NSRegularExpression(
-      pattern: #"(?is)<(script|style|noscript|svg)\b.*?</\1>"#)
-    static let lineBreak = try! NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
-    static let listItem = try! NSRegularExpression(pattern: #"(?i)<li\b[^>]*>"#)
-    static let blockOpening = try! NSRegularExpression(
-      pattern: #"(?i)<(p|div|h[1-6]|tr|section|article|header|footer|table|ul|ol|dl|dt|dd)\b[^>]*>"#
-    )
-    static let blockClosing = try! NSRegularExpression(
-      pattern: #"(?i)</(p|div|li|h[1-6]|tr|section|article|header|footer|table|ul|ol|dl|dt|dd)>"#)
-    static let anyTag = try! NSRegularExpression(pattern: #"<[^>]+>"#)
-    static let repeatedWhitespace = try! NSRegularExpression(pattern: #"\s{2,}"#)
     static let rawURL = try! NSRegularExpression(pattern: #"https?://\S+"#)
-    static let markdownLink = try! NSRegularExpression(pattern: #"\[[^\]]*\]\([^)]+\)"#)
     static let versionNumber = try! NSRegularExpression(
       pattern: #"\bv?\d+(?:\.\d+){1,}(?:\.\d+)?\b"#, options: .caseInsensitive)
     static let namedDate = try! NSRegularExpression(
@@ -40,12 +28,14 @@ enum ReleaseNotesMarkup {
       options: .caseInsensitive)
     static let isoDate = try! NSRegularExpression(pattern: #"\b\d{4}-\d{2}-\d{2}\b"#)
     static let firstRawURL = try! NSRegularExpression(pattern: #"https?://[^\s<>\"']+"#)
-    static let anchorWithLabel = try! NSRegularExpression(
-      pattern: #"(?is)<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>"#)
-    static let anchorHref = try! NSRegularExpression(
-      pattern: #"(?is)<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"']"#)
-    static let htmlEntity = try! NSRegularExpression(
-      pattern: #"&(?:#[xX][0-9A-Fa-f]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);"#)
+    static let nonBodyLine = try! NSRegularExpression(
+      pattern:
+        #"(?i)^(?:download\b|extended stable\b|requires\b|for Intel & Apple|macOS.*Version|What's New in|What’s New in)|\brequires\s*$"#
+    )
+    static let mdxDeclaration = try! NSRegularExpression(pattern: #"(?i)^(import|export)\s+"#)
+    static let codeLabel = try! NSRegularExpression(pattern: #"`([^`\n]+)`"#)
+    static let boldLabel = try! NSRegularExpression(pattern: #"\*\*([^*]+)\*\*"#)
+    static let strongLabel = try! NSRegularExpression(pattern: #"__([^_]+)__"#)
     static let markdownDisclosureTag = try! NSRegularExpression(
       pattern: #"(?i)</?(?:details|summary)\b"#)
   }
@@ -84,7 +74,7 @@ enum ReleaseNotesMarkup {
     "linux", "loading...", "loading…", "macos", "windows",
   ]
   static let webPageChromeReleaseTerms = [
-    "release", "changelog", "change log", "fixed", "bug", "improved", "added", "security",
+    "fixed", "improved", "added", "release", "changelog", "change log", "bug", "security",
     "resolved",
   ]
 
@@ -98,32 +88,32 @@ enum ReleaseNotesMarkup {
     else {
       return .failure(LatestError.releaseNotesUnavailable)
     }
-    return render(preparedMarkup)
+    return .success(preparedMarkup)
   }
 
-  @MainActor
+  @concurrent
   static func attributedStringByPreparingOffMain(
     from markup: String,
     baseURL: URL?,
     relevantVersion: String?
   ) async -> ReleaseNotesProvider.ReleaseNotes {
-    let preparedMarkup = await prepareOffMain {
+    let preparedMarkup = withPreparationInterval {
       prepare(markup, baseURL: baseURL, relevantVersion: relevantVersion)
     }
     guard let preparedMarkup else {
       return .failure(LatestError.releaseNotesUnavailable)
     }
-    return render(preparedMarkup)
+    return .success(preparedMarkup)
   }
 
-  @MainActor
+  @concurrent
   static func githubAttributedStringByPreparingOffMain(
     from markup: String,
     title: String?,
     baseURL: URL?,
     relevantVersion: String?
   ) async -> ReleaseNotesProvider.ReleaseNotes? {
-    let preparedMarkup = await prepareOffMain {
+    let preparedMarkup = withPreparationInterval {
       guard isUsefulReleaseNotesText(markup, relevantVersion: relevantVersion) else {
         return nil
       }
@@ -136,17 +126,17 @@ enum ReleaseNotesMarkup {
       return prepare(renderedMarkup, baseURL: baseURL, relevantVersion: nil)
     }
     guard let preparedMarkup else { return nil }
-    return render(preparedMarkup)
+    return .success(preparedMarkup)
   }
 
-  @MainActor
+  @concurrent
   static func attributedStringFromChangelogByPreparingOffMain(
     fromHTML html: String,
     baseURL: URL,
     relevantVersion: String?,
     allowFirstSectionFallback: Bool
   ) async -> ReleaseNotesProvider.ReleaseNotes? {
-    let preparedMarkup = await prepareOffMain {
+    let preparedMarkup = withPreparationInterval {
       guard
         let relevantText = relevantChangelogText(
           fromHTML: html,
@@ -158,38 +148,31 @@ enum ReleaseNotesMarkup {
       return prepare(relevantText, baseURL: baseURL, relevantVersion: nil)
     }
     guard let preparedMarkup else { return nil }
-    return render(preparedMarkup)
+    return .success(preparedMarkup)
   }
 
-  private static func prepareOffMain(
-    _ operation: @escaping @Sendable () -> AttributedString?
-  ) async -> AttributedString? {
-    let preparationTask = Task.detached(priority: .userInitiated) {
-      guard !Task.isCancelled else { return Optional<AttributedString>.none }
-      let signpostID = releaseNotesSignposter.makeSignpostID()
-      let interval = releaseNotesSignposter.beginInterval("Prepare Release Notes", id: signpostID)
-      defer { releaseNotesSignposter.endInterval("Prepare Release Notes", interval) }
-      let text = operation()
-      return Task.isCancelled ? nil : text
-    }
-    return await withTaskCancellationHandler {
-      await preparationTask.value
-    } onCancel: {
-      preparationTask.cancel()
-    }
+  private static func withPreparationInterval(
+    _ operation: () -> ReleaseNotesContent?
+  ) -> ReleaseNotesContent? {
+    guard !Task.isCancelled else { return nil }
+    let signpostID = releaseNotesSignposter.makeSignpostID()
+    let interval = releaseNotesSignposter.beginInterval("Prepare Release Notes", id: signpostID)
+    defer { releaseNotesSignposter.endInterval("Prepare Release Notes", interval) }
+    let text = operation()
+    return Task.isCancelled ? nil : text
   }
 
   private static func prepare(_ markup: String, baseURL: URL?, relevantVersion: String?)
-    -> AttributedString?
+    -> ReleaseNotesContent?
   {
 
     let trimmedMarkup = markup.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedMarkup.isEmpty else { return nil }
 
-    let sourceMarkup =
-      trimmedMarkup.containsHTMLTag ? trimmedMarkup : Self.normalizedPlainText(trimmedMarkup)
+    let isHTML = trimmedMarkup.containsHTMLTag
+    let sourceMarkup = isHTML ? trimmedMarkup : Self.normalizedPlainText(trimmedMarkup)
     let markup: String
-    if sourceMarkup.containsHTMLTag,
+    if isHTML || sourceMarkup.containsHTMLTag,
       let relevantVersion,
       let text = Self.relevantChangelogText(
         fromHTML: sourceMarkup, version: relevantVersion,
@@ -205,7 +188,7 @@ enum ReleaseNotesMarkup {
 
     let normalizedMarkup = Self.removingDuplicateLeadingLines(markup)
     let isValidatedZedArticle =
-      baseURL?.host?.localizedCaseInsensitiveContains("zed.dev") == true
+      baseURL?.releaseNotesSite == .zed
       && ZedReleaseNotesExtractor.isUsefulZedReleaseArticleText(normalizedMarkup)
     guard
       isValidatedZedArticle
@@ -229,20 +212,17 @@ enum ReleaseNotesMarkup {
     return ReleaseNotesDocument.prepare(markdown, baseURL: baseURL)
   }
 
-  private static func render(_ text: AttributedString) -> ReleaseNotesProvider.ReleaseNotes {
-    .success(ReleaseNotesContent(text))
-  }
-
 }
 
 extension String {
 
   var containsHTMLTag: Bool {
+    guard utf8.contains(UInt8(ascii: "<")) else { return false }
     // Markdown can contain inline HTML/MDX. Do not flatten the whole document
     // simply because a later paragraph includes a tag.
     let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmed.hasPrefix("<"),
-      trimmed.range(of: #"(?m)^\s*(?:#{1,6} |[-*] |---\s*$)"#, options: .regularExpression) != nil
+      trimmed.range(of: #"(?m)^\h*(?:#{1,6} |[-*] |---\h*$)"#, options: .regularExpression) != nil
     {
       return false
     }

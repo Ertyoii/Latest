@@ -4,18 +4,18 @@ import Synchronization
 /// Some vendors update their payload without updating the outer bundle's plist.
 /// Read their installed metadata without executing an application's code during a scan.
 enum InstalledAppVersion {
-  static func resolve(
-    for bundle: App.Bundle,
-    applicationSupport: URL = FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent("Library/Application Support", isDirectory: true)
-  ) -> App.Bundle {
+  static func resolve(for bundle: App.Bundle, applicationSupport: URL? = nil) -> App.Bundle {
     let payload: (String, URL)?
     switch bundle.bundleIdentifier {
     case "md.obsidian":
-      payload = obsidianPayload(for: bundle, applicationSupport: applicationSupport)
+      // Looking up the user's home directory for every other app can cost
+      // more than checking its entire cached file signature.
+      payload = obsidianPayload(
+        for: bundle, applicationSupport: applicationSupport ?? URL.applicationSupportDirectory)
     case "com.zed-industries.delta":
-      let executable = bundle.fileURL.appendingPathComponent("Contents/MacOS/delta-app")
-      payload = deltaVersion(at: executable).map { ($0, executable) }
+      let executable = bundle.fileURL.appendingPathComponent(
+        "Contents/MacOS/delta-app", isDirectory: false)
+      payload = cachedVersion(at: executable, read: readDeltaVersion).map { ($0, executable) }
     default:
       return bundle
     }
@@ -43,118 +43,191 @@ enum InstalledAppVersion {
       && url.pathExtension == "asar"
     {
       let number = String(url.deletingPathExtension().lastPathComponent.dropFirst(9))
-      guard isVersion(number),
+      guard isVersion(number) else { continue }
+      let candidate = Version(versionNumber: number, buildNumber: nil)
+      guard
         (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-        version.comparisonForUpdate(to: Version(versionNumber: number, buildNumber: nil)) == .older,
-        asarVersion(at: url) == number
+        version.comparisonForUpdate(to: candidate) == .older,
+        cachedVersion(at: url, read: asarVersion) == number
       else { continue }
       selected = (number, url)
-      version = Version(versionNumber: number, buildNumber: nil)
+      version = candidate
     }
     return selected
   }
 
+  private struct ASARIndex: Decodable {
+    struct Files: Decodable {
+      struct Entry: Decodable {
+        let size: Int
+        let offset: String
+
+        func start(in fileSize: Int, payload: Int) -> Int? {
+          guard let offset = Int(offset), offset >= 0, offset <= fileSize - payload,
+            size >= 0, size <= fileSize - payload - offset
+          else { return nil }
+          return payload + offset
+        }
+      }
+      let main: Entry
+      let package: Entry
+      private enum CodingKeys: String, CodingKey {
+        case main = "main.js"
+        case package = "package.json"
+      }
+    }
+    let files: Files
+  }
+
   /// ASAR starts with two Chromium Pickle headers, followed by a JSON file index.
-  /// Bound both reads; a malformed archive must fall back to the bundle version.
+  /// Read just the required entries and keep every read on the validated descriptor.
   static func asarVersion(at url: URL) -> String? {
-    guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
-    defer { try? file.close() }
-    guard let prefix = try? file.read(upToCount: 16), prefix.count == 16 else { return nil }
-    func uint32(_ offset: Int) -> UInt64 {
-      (0..<4).reduce(0) { $0 | UInt64(prefix[offset + $1]) << ($1 * 8) }
+    struct Package: Decodable {
+      let name: String
+      let version: String
+    }
+
+    guard let file = BoundedFile(url), let prefix = file.read(at: 0, count: 16) else { return nil }
+    func uint32(_ offset: Int) -> Int {
+      prefix.withUnsafeBytes {
+        Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+      }
     }
     let headerSize = uint32(4)
     let jsonSize = uint32(12)
-    guard uint32(0) == 4, headerSize >= 8, headerSize <= 4 * 1_024 * 1_024,
-      jsonSize <= headerSize - 8,
-      let header = try? file.read(upToCount: Int(jsonSize)), header.count == Int(jsonSize),
-      let index = try? JSONSerialization.jsonObject(with: header) as? [String: Any],
-      let files = index["files"] as? [String: Any], files["main.js"] != nil,
-      let entry = files["package.json"] as? [String: Any],
-      let offsetString = entry["offset"] as? String, let offset = UInt64(offsetString),
-      let size = entry["size"] as? Int, (1...65_536).contains(size),
-      offset <= UInt64.max - headerSize - 8
+    let payload = 8 + headerSize
+    let decoder = JSONDecoder()
+    guard uint32(0) == 4, (8...4 * 1_024 * 1_024).contains(headerSize), payload <= file.size,
+      jsonSize <= headerSize - 8, let header = file.read(at: 16, count: jsonSize),
+      let files = try? decoder.decode(ASARIndex.self, from: header).files,
+      files.main.start(in: file.size, payload: payload) != nil,
+      (1...65_536).contains(files.package.size),
+      let position = files.package.start(in: file.size, payload: payload),
+      let data = file.read(at: position, count: files.package.size),
+      let package = try? decoder.decode(Package.self, from: data),
+      package.name == "obsidian-dev", isVersion(package.version)
     else { return nil }
-    do {
-      try file.seek(toOffset: 8 + headerSize + offset)
-      guard let data = try file.read(upToCount: size), data.count == size,
-        let package = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-        package["name"] as? String == "obsidian-dev",
-        let version = package["version"] as? String, isVersion(version)
-      else { return nil }
-      return version
-    } catch { return nil }
+    return package.version
   }
 
-  private struct DeltaVersionCache: Sendable {
-    let size: Int
-    let date: Date?
-    let version: String?
+  private struct Payload: Sendable {
+    let signature: FileSystemItemSignature
+    let version: String
   }
-  private static let deltaVersions = Mutex([URL: DeltaVersionCache]())
+  private static let payloads = Mutex(ExpiringCache<URL, Payload>(countLimit: 64))
 
-  static func deltaVersion(at url: URL) -> String? {
-    guard
-      let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-      let size = values.fileSize, size <= 512 * 1_024 * 1_024
+  /// Only discovery uses this cache. The installer always validates the actual
+  /// archive, even when a previous scan already read the same version.
+  private static func cachedVersion(at url: URL, read: (URL) -> String?) -> String? {
+    guard let signature = FileSystemItemSignature(url: url), signature.isRegularFile
     else { return nil }
-    if let cached = deltaVersions.withLock({ $0[url] }),
-      cached.size == size, cached.date == values.contentModificationDate
-    {
+    if let cached = payloads.withLock({ $0.value(for: url) }), cached.signature == signature {
       return cached.version
     }
-    // Map and scan outside the cache lock so unrelated discovery is never blocked by I/O.
-    let version = readDeltaVersion(at: url)
-    deltaVersions.withLock { cache in
-      if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
-      cache[url] = DeltaVersionCache(
-        size: size, date: values.contentModificationDate, version: version)
+    guard let version = read(url) else { return nil }
+    payloads.withLock { cache in
+      cache.store(
+        Payload(signature: signature, version: version), for: url, lifetime: .seconds(3600))
     }
     return version
   }
 
   private static func readDeltaVersion(at url: URL) -> String? {
-    guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-    let marker = Data("delta_version".utf8)
-    let suffix = Data("zed_username".utf8)
-    var position = data.startIndex
-    while position < data.endIndex,
-      let range = data.range(of: marker, in: position..<data.endIndex)
-    {
-      position = range.upperBound
-      let bytes = data[position...].prefix(32).prefix { (48...57).contains($0) || $0 == 46 }
-      if let number = String(bytes: bytes, encoding: .utf8), isVersion(number),
-        data.dropFirst(position + bytes.count).starts(with: suffix)
-      {
-        return number
+    guard let file = BoundedFile(url, followSymlinks: true), file.size <= 512 * 1_024 * 1_024
+    else { return nil }
+    let diagnostic: StaticString = "could not build HTTP client"
+    let commitLength = 40
+    let versionLimit = 32
+    let overlapSize = versionLimit + commitLength + diagnostic.utf8CodeUnitCount
+    var offset = 0
+    var version: String?
+    var conflictingVersions = false
+    while offset < file.size {
+      // Include complete metadata for a marker straddling the read boundary.
+      // A marker wholly in the overlap was already checked with its full prefix.
+      let overlap = min(offset, overlapSize)
+      let end = min(offset + 512 * 1_024, file.size)
+      guard let data = file.read(at: offset - overlap, count: end - offset + overlap) else {
+        return nil
+      }
+      offset = end
+      var cursor = data.startIndex
+      while let marker = data.firstMarker("zed_username", from: cursor) {
+        cursor = marker.upperBound
+        guard cursor > overlap else { continue }
+        let prefix = data[..<marker.lowerBound]
+        let bytes = trailingVersion(in: prefix.suffix(versionLimit))
+        let key = "delta_version".utf8
+        if !bytes.isEmpty, prefix.dropLast(bytes.count).suffix(key.count).elementsEqual(key),
+          let number = String(bytes: bytes, encoding: .utf8), isVersion(number)
+        {
+          return number
+        }
+      }
+
+      // Recent builds place the version and source commit before a diagnostic.
+      // Trust these only when they agree and no explicit version key was found.
+      guard !conflictingVersions else { continue }
+      cursor = data.startIndex
+      while let marker = data.firstMarker(diagnostic, from: cursor) {
+        cursor = marker.upperBound
+        guard cursor > overlap else { continue }
+        let prefix = data[..<marker.lowerBound]
+        let commit = prefix.suffix(commitLength)
+        guard commit.count == commitLength,
+          commit.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { continue }
+        let bytes = trailingVersion(in: prefix.dropLast(commitLength).suffix(versionLimit))
+        guard let number = String(bytes: bytes, encoding: .utf8), isVersion(number) else {
+          continue
+        }
+        if let version, version != number {
+          conflictingVersions = true
+          break
+        }
+        version = number
       }
     }
-    // Current builds store version + 40-byte source commit before this startup
-    // diagnostic, rather than beside the telemetry key. Validate both fields;
-    // arbitrary dependency versions elsewhere in the executable are not evidence.
-    let diagnostic = Data("could not build HTTP client".utf8)
-    position = data.startIndex
-    var version: String?
-    while position < data.endIndex,
-      let range = data.range(of: diagnostic, in: position..<data.endIndex)
-    {
-      position = range.upperBound
-      let metadata = data[..<range.lowerBound].suffix(72)
-      let commit = metadata.suffix(40)
-      guard commit.count == 40,
-        commit.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
-      else { continue }
-      let bytes = metadata.dropLast(40).reversed().prefix {
-        (48...57).contains($0) || $0 == 46
-      }.reversed()
-      guard let number = String(bytes: bytes, encoding: .utf8), isVersion(number) else { continue }
-      if let version, version != number { return nil }
-      version = number
+    return conflictingVersions ? nil : version
+  }
+
+  private static func trailingVersion(in data: Data) -> Data {
+    var start = data.endIndex
+    while start > data.startIndex {
+      let byte = data[start - 1]
+      guard (48...57).contains(byte) || byte == UInt8(ascii: ".") else { break }
+      start -= 1
     }
-    return version
+    return data[start...]
   }
 
   private static func isVersion(_ string: String) -> Bool {
     string.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil
+  }
+}
+
+extension Data {
+  /// Search for a fixed binary marker, limiting candidate starts so the
+  /// complete comparison always stays inside this read.
+  fileprivate func firstMarker(_ marker: StaticString, from index: Index) -> Range<Index>? {
+    let length = marker.utf8CodeUnitCount
+    guard length > 0, index >= startIndex, index <= endIndex - length else { return nil }
+    return withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Range<Index>? in
+      guard let base = bytes.baseAddress else { return nil }
+      let pattern = marker.utf8Start
+      let limit = bytes.count - length + 1
+      var position = index - startIndex
+      while position < limit,
+        let match = memchr(base + position, Int32(pattern.pointee), limit - position)
+      {
+        let offset = base.distance(to: match)
+        if memcmp(match, pattern, length) == 0 {
+          let found = startIndex + offset
+          return found..<(found + length)
+        }
+        position = offset + 1
+      }
+      return nil
+    }
   }
 }

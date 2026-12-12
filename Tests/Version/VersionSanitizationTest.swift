@@ -39,6 +39,32 @@ class VersionSanitizationTest: XCTestCase {
       remoteVersion.sanitize(with: appVersion), Version(versionNumber: "1.2", buildNumber: "40"))
   }
 
+  func testPatchOrMinorNumberThatCoincidesWithLocalBuildStillOffersTheUpdate() {
+    for (installed, build, remote) in [
+      ("1.2", "2", "2.2"), ("1.2.4", "5", "1.2.5"), ("1.2.0", "5", "1.2.5"),
+      ("1", "1", "1.1"),
+    ] {
+      let app = App.Bundle(
+        version: Version(versionNumber: installed, buildNumber: build),
+        name: "Example", bundleIdentifier: "test.version",
+        fileURL: URL(filePath: "/tmp/Version.app"), source: .appStore,
+        modificationDate: .distantPast)
+      let update = App.Update(
+        app: app, remoteVersion: Version(versionNumber: remote, buildNumber: nil),
+        minimumOSVersion: nil, source: .appStore, date: nil, releaseNotes: nil,
+        updateAction: .builtIn { _ in })
+      let result = update.sanitized(for: app)
+      XCTAssertTrue(result.updateAvailable, "\(installed) (\(build)) → \(remote)")
+      XCTAssertEqual(result.remoteVersion.versionNumber, remote)
+    }
+  }
+
+  func testMatchingDisplayAndBuildDoNotEraseTheRemoteDisplayVersion() {
+    let local = Version(versionNumber: "2.0", buildNumber: "2.0")
+    let remote = Version(versionNumber: "2.0", buildNumber: nil)
+    XCTAssertEqual(remote.sanitize(with: local), remote)
+  }
+
   func testVersionNumberReplacedByBuildNumber() {
     var appVersion = Version(versionNumber: "1.2", buildNumber: "40")
     var remoteVersion = Version(versionNumber: "40", buildNumber: nil)

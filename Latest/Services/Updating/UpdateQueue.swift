@@ -49,9 +49,8 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
   func state(for identifier: App.Bundle.Identifier) -> UpdateOperation.ProgressState {
     operationIndexLock.withLock {
       if let operation = operationsByIdentifier[identifier] {
-        let progress = operation.progressState
-        if !operation.isFinished { return progress }
-        if case .error(let failure as AppStoreUpdateFailure) = progress { return .error(failure) }
+        if let progress = operation.activeProgress { return progress }
+        if let failure = operation.error as? AppStoreUpdateFailure { return .error(failure) }
       }
       return appStoreFailures[identifier].map { .error($0) } ?? .none
     }
@@ -77,8 +76,8 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
       self?.removeIndexedOperation(operation)
     }
 
-    operation.progressHandler = { [weak self] identifier in
-      self?.publishState(for: identifier)
+    operation.progressHandler = { [weak self] operation in
+      self?.publishState(for: operation)
     }
 
     super.addOperation(op)
@@ -86,11 +85,24 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
 
   // MARK: - State Feeds
 
-  /// Bounded structured-concurrency feeds used by SwiftUI rows.
+  /// One set of listeners and one pending measurement per visible app.
+  /// Access only while holding stateFeedLock.
+  private final class Feed {
+    var listeners = [UUID: AsyncStream<UpdateProgressState>.Continuation]()
+    var pending: UpdateProgressState?
+
+    func publish(_ progress: UpdateProgressState) {
+      pending = nil
+      for listener in listeners.values { listener.yield(progress) }
+    }
+
+    func flush() {
+      if let pending { publish(pending) }
+    }
+  }
+
   private let stateFeedLock = NSLock()
-  private var stateContinuations = [
-    App.Bundle.Identifier: [UUID: AsyncStream<UpdateOperation.ProgressState>.Continuation]
-  ]()
+  private var feeds = [App.Bundle.Identifier: Feed]()
 
   @MainActor
   func states(for identifier: App.Bundle.Identifier) -> AsyncStream<UpdateOperation.ProgressState> {
@@ -117,8 +129,13 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
       bufferingPolicy: .bufferingNewest(1)
     )
     let currentState = stateFeedLock.withLock {
+      let feed = feeds[identifier] ?? Feed()
+      // Flush to existing readers before adding a new one. Its initial
+      // snapshot already includes all progress recorded so far.
+      feed.flush()
       let current = state(for: identifier)
-      stateContinuations[identifier, default: [:]][streamIdentifier] = continuation
+      feed.listeners[streamIdentifier] = continuation
+      feeds[identifier] = feed
       if includesCurrentState { continuation.yield(current) }
       return current
     }
@@ -130,16 +147,24 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
     return (currentState, stream)
   }
 
-  /// Delivers progress to the app's bounded state feeds.
-  private func publishState(for identifier: App.Bundle.Identifier) {
-    // AsyncStream continuations are thread-safe. Yield directly so their bounded
-    // buffers coalesce progress before any MainActor work is scheduled. Sampling
-    // inside the lock serializes concurrent publishers and captures terminal errors
-    // before the operation is removed from the queue.
+  private func publishState(for operation: UpdateOperation) {
+    let identifier = operation.appIdentifier
     stateFeedLock.withLock {
-      guard let continuations = stateContinuations[identifier] else { return }
-      let state = self.state(for: identifier)
-      for continuation in continuations.values { continuation.yield(state) }
+      guard let feed = feeds[identifier], let progress = operation.activeProgress else { return }
+      switch progress {
+      case .downloading, .extracting:
+        // Coalesce chunks while the main actor is busy. Phase changes and
+        // completion supersede any pending measurement synchronously.
+        let scheduled = feed.pending != nil
+        feed.pending = progress
+        guard !scheduled else { return }
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          self.stateFeedLock.withLock { self.feeds[identifier]?.flush() }
+        }
+      default:
+        feed.publish(progress)
+      }
     }
   }
 
@@ -147,10 +172,9 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
     _ streamIdentifier: UUID, for identifier: App.Bundle.Identifier
   ) {
     stateFeedLock.withLock {
-      stateContinuations[identifier]?.removeValue(forKey: streamIdentifier)
-      if stateContinuations[identifier]?.isEmpty == true {
-        stateContinuations.removeValue(forKey: identifier)
-      }
+      guard let feed = feeds[identifier] else { return }
+      feed.listeners.removeValue(forKey: streamIdentifier)
+      if feed.listeners.isEmpty { feeds[identifier] = nil }
     }
   }
 
@@ -179,6 +203,7 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
         return false
       }
 
+      guard operation.prepareToEnqueue() else { return false }
       appStoreFailures[operation.appIdentifier] = nil
       operationsByIdentifier[operation.appIdentifier] = operation
       return true

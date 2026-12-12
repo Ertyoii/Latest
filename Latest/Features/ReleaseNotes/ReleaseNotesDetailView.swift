@@ -12,28 +12,35 @@ import AppKit
 import SwiftUI
 
 struct ReleaseNotesDetailView: View {
-  @ObservedObject var updatesViewModel: UpdatesListViewModel
+  private struct Selection: Equatable {
+    let app: ObjectIdentifier?
+    let keyboard: Bool
+  }
+
+  let updatesViewModel: UpdatesListViewModel
   @StateObject private var detailViewModel: ReleaseNotesDetailViewModel
-  let showsSupportStatus: Bool
 
   init(
     updatesViewModel: UpdatesListViewModel,
-    detailViewModel: ReleaseNotesDetailViewModel = ReleaseNotesDetailViewModel(),
-    showsSupportStatus: Bool = true
+    detailViewModel: ReleaseNotesDetailViewModel? = nil
   ) {
     self.updatesViewModel = updatesViewModel
-    self.showsSupportStatus = showsSupportStatus
-    _detailViewModel = StateObject(wrappedValue: detailViewModel)
+    _detailViewModel = StateObject(wrappedValue: detailViewModel ?? ReleaseNotesDetailViewModel())
   }
 
   var body: some View {
     ReleaseNotesDetailSurface(
       app: detailViewModel.app,
       contentState: detailViewModel.contentState,
-      showsSupportStatus: showsSupportStatus,
+      showsSupportStatus: updatesViewModel.showsSupportStatus,
       updating: updatesViewModel.updating
     )
-    .task(id: updatesViewModel.selectedApp.map(ObjectIdentifier.init)) {
+    .task(
+      id: Selection(
+        app: updatesViewModel.selectedApp.map(ObjectIdentifier.init),
+        keyboard: updatesViewModel.isKeyboardSelection)
+    ) {
+      guard !Task.isCancelled else { return }
       detailViewModel.display(
         updatesViewModel.selectedApp,
         waitForSelectionToSettle: updatesViewModel.isKeyboardSelection)
@@ -121,7 +128,6 @@ struct ReleaseNotesHeaderView: View {
   let updating: any AppUpdating
   // App equality compares identifiers and versions; refreshed metadata/actions need object identity.
   private let appIdentity: ObjectIdentifier
-  @State private var icon: NSImage?
 
   init(
     app: App, showsSupportStatus: Bool = true,
@@ -135,17 +141,9 @@ struct ReleaseNotesHeaderView: View {
 
   var body: some View {
     HStack(spacing: 5) {
-      Group {
-        if let icon {
-          Image(nsImage: icon)
-            .resizable()
-            .scaledToFit()
-        } else {
-          Color.clear
-        }
-      }
-      .frame(width: VisualMetrics.detailIconSize, height: VisualMetrics.detailIconSize)
-      .accessibilityHidden(true)
+      AppIconView(app: app, showsPlaceholder: false)
+        .frame(width: VisualMetrics.detailIconSize, height: VisualMetrics.detailIconSize)
+        .accessibilityHidden(true)
 
       ReleaseNotesHeaderControls(
         app: app, showsSupportStatus: showsSupportStatus, updating: updating
@@ -161,11 +159,6 @@ struct ReleaseNotesHeaderView: View {
     }
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("release-notes.header")
-    .task(id: appIdentity) {
-      let loadedIcon = await IconCache.shared.icon(for: app)
-      guard !Task.isCancelled else { return }
-      icon = loadedIcon
-    }
   }
 
 }

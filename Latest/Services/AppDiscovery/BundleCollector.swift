@@ -6,7 +6,6 @@
 //  Copyright © 2024 Max Langer. All rights reserved.
 //
 
-import Darwin
 import Foundation
 import Synchronization
 import UniformTypeIdentifiers
@@ -34,7 +33,6 @@ enum BundleCollector {
   ])
 
   private static let metadataCache = BundleMetadataCache()
-  private static let collectionCountCache = BundleCollectionCountCache()
 
   /// Returns a list of application bundles at the given URL.
   static func collectBundles(at url: URL) -> [App.Bundle] {
@@ -47,14 +45,16 @@ enum BundleCollector {
 
   private static func collectBundlesUncoordinated(at url: URL) -> [App.Bundle] {
     guard !isInExcludedSubfolder(url) else { return [] }
+    let rootPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+    guard !isSystemPath(rootPath) else { return [] }
 
     let enumerator = FileManager.default.enumerator(
       at: url,
-      includingPropertiesForKeys: [],
+      includingPropertiesForKeys: [.isSymbolicLinkKey],
       options: [.skipsHiddenFiles]
     )
 
-    var bundles = [App.Bundle]()
+    var candidates = [URL]()
     while let bundleURL = enumerator?.nextObject() as? URL {
       guard !isExcludedSubfolder(bundleURL) else {
         enumerator?.skipDescendants()
@@ -63,10 +63,8 @@ enum BundleCollector {
 
       let pathExtension = bundleURL.pathExtension.lowercased()
       if pathExtension == appExtension {
-        if let bundle = cachedBundle(forAppAt: bundleURL) {
-          bundles.append(bundle)
-        }
         enumerator?.skipDescendants()
+        candidates.append(bundleURL)
         continue
       }
 
@@ -75,20 +73,51 @@ enum BundleCollector {
       }
     }
 
-    metadataCache.pruneEntries(below: url, keeping: Set(bundles.map(\.fileURL)))
-    collectionCountCache.store(bundles.count, for: url)
+    let bundles = load(candidates, below: url, checkAllPaths: rootPath == "/")
+    metadataCache.pruneEntries(below: url, keeping: bundles)
     return bundles
+  }
+
+  private static func load(_ candidates: [URL], below root: URL, checkAllPaths: Bool) -> [App
+    .Bundle]
+  {
+    @Sendable func read(_ url: URL) -> App.Bundle? {
+      // FileManager never descends into directory symlinks. Resolve individual
+      // links, unknown file kinds and walks from / before accepting an app.
+      let isLink = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink
+      if (checkAllPaths || isLink != false) && !shouldIncludeApplication(at: url) { return nil }
+      // /var may be enumerated as /private/var. Use the same identity as
+      // direct post-install lookups and the saved inventory.
+      return cachedBundle(forAppAt: url.standardizedFileURL)
+    }
+
+    // Keep small directories and remote volumes serial. Read contiguous
+    // batches on local disks and restore enumeration order before publishing.
+    let workers = min(6, ProcessInfo.processInfo.activeProcessorCount, candidates.count / 32)
+    guard workers > 1,
+      (try? root.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == true
+    else { return candidates.compactMap(read) }
+    let batches = Mutex(Array(repeating: [App.Bundle](), count: workers))
+    DispatchQueue.concurrentPerform(iterations: workers) { index in
+      let start = index * candidates.count / workers
+      let end = (index + 1) * candidates.count / workers
+      let batch = autoreleasepool { candidates[start..<end].compactMap(read) }
+      batches.withLock { $0[index] = batch }
+    }
+    return batches.withLock { $0.flatMap { $0 } }
   }
 
   /// Returns a recently collected app count without walking the directory again.
   static func cachedBundleCount(at url: URL) -> Int? {
-    collectionCountCache.count(for: url)
+    collectionCoordinator.cachedBundleCount(at: url)
   }
 
   /// Returns a single application bundle at the given URL.
   static func collectBundle(at url: URL) -> App.Bundle? {
-    guard url.pathExtension.lowercased() == appExtension else { return nil }
-    return cachedBundle(forAppAt: url)
+    guard url.pathExtension.lowercased() == appExtension, shouldIncludeApplication(at: url) else {
+      return nil
+    }
+    return cachedBundle(forAppAt: url.standardizedFileURL)
   }
 
   // MARK: - Utilities
@@ -102,15 +131,8 @@ enum BundleCollector {
   }
 
   private static func cachedBundle(forAppAt url: URL) -> App.Bundle? {
-    guard shouldIncludeApplication(at: url) else { return nil }
-
-    guard let signature = BundleFileSignature(appURL: url) else {
-      metadataCache.removeBundle(forAppAt: url)
-      return nil
-    }
-
-    let bundle = metadataCache.bundle(forAppAt: url, signature: signature) {
-      Self.bundle(forAppAt: url, modificationDate: signature.bundleModificationDate)
+    let bundle = metadataCache.bundle(forAppAt: url) { signature in
+      Self.bundle(forAppAt: url, signature: signature)
     }
     // Payload updates can happen outside the bundle, so resolve them after the plist cache.
     return bundle.map { InstalledAppVersion.resolve(for: $0) }
@@ -120,12 +142,15 @@ enum BundleCollector {
   /// third-party application library, even if `/System` is added as a custom
   /// search location.
   static func shouldIncludeApplication(at url: URL) -> Bool {
-    let path = url.resolvingSymlinksInPath().standardizedFileURL.path
-    return path != "/System" && !path.hasPrefix("/System/")
+    !isSystemPath(url.resolvingSymlinksInPath().standardizedFileURL.path)
+  }
+
+  private static func isSystemPath(_ path: String) -> Bool {
+    path == "/System" || path.hasPrefix("/System/")
   }
 
   /// Returns a bundle representation for the app at the given url, without Spotlight Metadata.
-  static private func bundle(forAppAt url: URL, modificationDate: Date) -> App.Bundle? {
+  private static func bundle(forAppAt url: URL, signature: BundleFileSignature) -> App.Bundle? {
     guard let infoDictionary = Bundle.infoDictionary(forAppAt: url),
       let identifier = infoDictionary.bundleIdentifier,
       let appName = infoDictionary.bundleName
@@ -138,9 +163,6 @@ enum BundleCollector {
       return nil
     }
 
-    // Find update source
-    let source = source(forAppAt: url, information: infoDictionary, bundleIdentifier: identifier)
-
     // Build version. Skip bundle if no version is provided.
     let version = Version(
       versionNumber: infoDictionary.versionNumber.flatMap {
@@ -152,6 +174,17 @@ enum BundleCollector {
       return nil
     }
 
+    let source: App.Source
+    if signature.receipt != nil {
+      source = .appStore
+    } else if SparkleFeed.feedURL(
+      from: infoDictionary, bundleIdentifier: identifier, bundleURL: url) != nil
+    {
+      source = .sparkle
+    } else {
+      source = .none
+    }
+
     // Create bundle
     return App.Bundle(
       version: version,
@@ -159,28 +192,12 @@ enum BundleCollector {
       bundleIdentifier: identifier,
       fileURL: url,
       source: source,
-      modificationDate: modificationDate
+      modificationDate: signature.bundleModificationDate
     )
   }
 
   private static func isExcludedBundleIdentifier(_ identifier: String) -> Bool {
     excludedBundleIdentifiers.contains { identifier.contains($0) }
-  }
-
-  private static func source(
-    forAppAt url: URL, information: [String: Any], bundleIdentifier: String
-  ) -> App.Source {
-    if AppStoreUpdateCheckerOperation.canPerformUpdateCheck(forAppAt: url) {
-      return .appStore
-    }
-
-    if SparkleFeed.feedURL(from: information, bundleIdentifier: bundleIdentifier, bundleURL: url)
-      != nil
-    {
-      return .sparkle
-    }
-
-    return .none
   }
 
 }
@@ -189,15 +206,16 @@ enum BundleCollector {
 final class BundleCollectionCoordinator: @unchecked Sendable {
   typealias Collector = @Sendable (URL) -> [App.Bundle]
 
-  private struct Slot {
-    var generation = 0
-    var isCollecting = false
+  /// The dictionary owns only in-flight walks. Waiters hold the exact walk
+  /// they joined, even if a new walk finishes before they reacquire the lock.
+  private final class Slot {
     var invalidated = false
-    var mostRecentBundles = [App.Bundle]()
+    var result: [App.Bundle]?
   }
 
   private let condition = NSCondition()
   private var slots = [URL: Slot]()
+  private var counts = ExpiringCache<URL, Int>(countLimit: 64)
   private let collector: Collector
   private let waiterDidJoin: @Sendable () -> Void
 
@@ -209,46 +227,42 @@ final class BundleCollectionCoordinator: @unchecked Sendable {
     self.waiterDidJoin = waiterDidJoin
   }
 
+  func cachedBundleCount(at url: URL) -> Int? {
+    let key = url.standardizedFileURL
+    return condition.withLock { counts.value(for: key) }
+  }
+
   // A post-install read must not join a Settings scan started before the receipt was written.
   func invalidateCollection(at url: URL) {
     let key = url.standardizedFileURL
     condition.lock()
-    if slots[key]?.isCollecting == true { slots[key]?.invalidated = true }
+    slots[key]?.invalidated = true
+    counts.remove(key)
     condition.unlock()
   }
 
   func collectBundles(at url: URL) -> [App.Bundle] {
     let key = url.standardizedFileURL
     condition.lock()
-    if slots[key]?.invalidated == true {
+    while let current = slots[key] {
+      let needsNewScan = current.invalidated
       waiterDidJoin()
-      while slots[key]?.invalidated == true { condition.wait() }
-    }
-    var slot = slots[key] ?? Slot()
-    if slot.isCollecting {
-      let awaitedGeneration = slot.generation
-      waiterDidJoin()
-      while slots[key, default: Slot()].generation == awaitedGeneration {
-        condition.wait()
+      while current.result == nil { condition.wait() }
+      if !needsNewScan, let result = current.result {
+        condition.unlock()
+        return result
       }
-      let bundles = slots[key, default: Slot()].mostRecentBundles
-      condition.unlock()
-      return bundles
     }
-
-    slot.isCollecting = true
+    let slot = Slot()
     slots[key] = slot
     condition.unlock()
 
     let bundles = collector(key)
 
     condition.lock()
-    slot = slots[key] ?? Slot()
-    slot.generation &+= 1
-    slot.isCollecting = false
-    slot.invalidated = false
-    slot.mostRecentBundles = bundles
-    slots[key] = slot
+    if !slot.invalidated { counts.store(bundles.count, for: key, lifetime: .seconds(60)) }
+    slot.result = bundles
+    slots[key] = nil
     condition.broadcast()
     condition.unlock()
     return bundles
@@ -263,19 +277,17 @@ private final class BundleMetadataCache: Sendable {
 
   private let entries = Mutex([URL: Entry]())
 
-  func bundle(forAppAt url: URL, signature: BundleFileSignature, loader: () -> App.Bundle?) -> App
-    .Bundle?
-  {
-    let key = url.standardizedFileURL
-
-    if let cachedBundle = entries.withLock({ $0[key] }) {
-      if cachedBundle.signature == signature {
-        return cachedBundle.bundle
-      }
+  func bundle(forAppAt key: URL, loader: (BundleFileSignature) -> App.Bundle?) -> App.Bundle? {
+    let cached = entries.withLock { $0[key] }
+    guard
+      let signature = BundleFileSignature(appURL: key, previousReceipt: cached?.signature.receipt)
+    else {
+      if cached != nil { entries.withLock { $0[key] = nil } }
+      return nil
     }
-
-    guard let bundle = loader() else {
-      removeBundle(forAppAt: url)
+    if let cached, cached.signature == signature { return cached.bundle }
+    guard let bundle = loader(signature) else {
+      if cached != nil { entries.withLock { $0[key] = nil } }
       return nil
     }
 
@@ -285,66 +297,18 @@ private final class BundleMetadataCache: Sendable {
     return bundle
   }
 
-  func removeBundle(forAppAt url: URL) {
-    let key = url.standardizedFileURL
-    entries.withLock { entries in
-      _ = entries.removeValue(forKey: key)
-    }
-  }
-
-  func pruneEntries(below rootURL: URL, keeping retainedURLs: Set<URL>) {
-    let rootPath = rootURL.standardizedFileURL.path
+  func pruneEntries(below rootURL: URL, keeping bundles: [App.Bundle]) {
+    let rootPath = rootURL.path
     let descendantPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-    let retainedURLs = Set(retainedURLs.map(\.standardizedFileURL))
+    let retainedURLs = Set(bundles.lazy.map(\.fileURL))
 
     entries.withLock { entries in
-      entries = entries.filter { url, _ in
+      let removed = entries.keys.filter { url in
+        guard !retainedURLs.contains(url) else { return false }
         let path = url.path
-        guard path == rootPath || path.hasPrefix(descendantPrefix) else { return true }
-        return retainedURLs.contains(url)
+        return path == rootPath || path.hasPrefix(descendantPrefix)
       }
-    }
-  }
-}
-
-private final class BundleCollectionCountCache: Sendable {
-  private struct Entry: Sendable {
-    let count: Int
-    let collectedAt: Date
-    var lastAccessedAt: Date
-  }
-
-  private let entries = Mutex([URL: Entry]())
-  private let lifetime: TimeInterval = 60
-  private let maximumEntryCount = 64
-
-  func count(for url: URL) -> Int? {
-    let key = url.standardizedFileURL
-    let now = Date()
-    return entries.withLock { entries in
-      guard var entry = entries[key], now.timeIntervalSince(entry.collectedAt) < lifetime else {
-        entries[key] = nil
-        return nil
-      }
-      entry.lastAccessedAt = now
-      entries[key] = entry
-      return entry.count
-    }
-  }
-
-  func store(_ count: Int, for url: URL) {
-    let key = url.standardizedFileURL
-    let now = Date()
-    entries.withLock { entries in
-      entries[key] = Entry(count: count, collectedAt: now, lastAccessedAt: now)
-      while entries.count > maximumEntryCount {
-        guard
-          let leastRecentlyUsedKey = entries.min(by: {
-            $0.value.lastAccessedAt < $1.value.lastAccessedAt
-          })?.key
-        else { return }
-        entries[leastRecentlyUsedKey] = nil
-      }
+      for url in removed { entries[url] = nil }
     }
   }
 }
@@ -352,72 +316,39 @@ private final class BundleCollectionCountCache: Sendable {
 private struct BundleFileSignature: Equatable, Sendable {
   let resources: FileSystemItemSignature?
   let infoPlist: FileSystemItemSignature
-  let standardReceipt: FileSystemItemSignature?
+  let receipt: AppStoreReceipt?
   let codeSignature: FileSystemItemSignature?
 
   /// Reuses the metadata already read for cache invalidation instead of
   /// issuing a second set of `stat` calls when constructing `App.Bundle`.
   var bundleModificationDate: Date {
-    [
-      resources,
-      Optional(infoPlist),
-      codeSignature,
-    ]
-    .compactMap { $0?.modificationDate }
-    .max() ?? .distantPast
+    max(
+      infoPlist.modificationDate, resources?.modificationDate ?? .distantPast,
+      codeSignature?.modificationDate ?? .distantPast)
   }
 
-  init?(appURL: URL) {
-    let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
-    let resourcesURL = contentsURL.appendingPathComponent("Resources", isDirectory: true)
-    let infoPlistURL = contentsURL.appendingPathComponent("Info.plist", isDirectory: false)
-    guard let infoPlist = FileSystemItemSignature(url: infoPlistURL) else {
+  init?(appURL: URL, previousReceipt: AppStoreReceipt?) {
+    let contents = appURL.path + "/Contents"
+    guard let infoPlist = FileSystemItemSignature(path: contents + "/Info.plist") else {
       return nil
     }
 
-    let standardReceiptURL = contentsURL.appendingPathComponent(
-      "_MASReceipt/receipt", isDirectory: false)
-
-    self.resources = FileSystemItemSignature(url: resourcesURL)
+    self.resources = FileSystemItemSignature(path: contents + "/Resources")
     self.infoPlist = infoPlist
-    self.standardReceipt = FileSystemItemSignature(url: standardReceiptURL)
-    self.codeSignature = FileSystemItemSignature(
-      url: contentsURL.appendingPathComponent("_CodeSignature/CodeResources", isDirectory: false))
-  }
-}
-
-private struct FileSystemItemSignature: Equatable, Sendable {
-  let modificationSeconds: Int
-  let modificationNanoseconds: Int
-  let size: Int64
-
-  var modificationDate: Date {
-    Date(
-      timeIntervalSince1970: TimeInterval(modificationSeconds)
-        + TimeInterval(modificationNanoseconds) / 1_000_000_000
-    )
-  }
-
-  init?(url: URL) {
-    var fileInfo = stat()
-    let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-      guard let path else { return -1 }
-      return stat(path, &fileInfo)
-    }
-    guard result == 0 else { return nil }
-
-    self.modificationSeconds = Int(fileInfo.st_mtimespec.tv_sec)
-    self.modificationNanoseconds = Int(fileInfo.st_mtimespec.tv_nsec)
-    self.size = fileInfo.st_size
+    self.receipt = AppStoreReceipt.find(inContentsAt: contents, previous: previousReceipt)
+    self.codeSignature = FileSystemItemSignature(path: contents + "/_CodeSignature/CodeResources")
   }
 }
 
 extension Bundle {
 
   /// Returns the bundle info dictionary which is guaranteed to be current.
-  fileprivate static func infoDictionary(forAppAt url: URL) -> [String: Any]? {
+  static func infoDictionary(forAppAt url: URL) -> [String: Any]? {
     let infoPlistURL = url.appendingPathComponent("Contents/Info.plist", isDirectory: false)
-    guard let data = try? Data(contentsOf: infoPlistURL) else {
+    guard
+      let data = BoundedFile.read(
+        infoPlistURL, maximumSize: 16 * 1_024 * 1_024, followSymlinks: true)
+    else {
       return nil
     }
 

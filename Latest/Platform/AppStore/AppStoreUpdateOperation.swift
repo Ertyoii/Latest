@@ -113,7 +113,7 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
     let task = Task {
       await AppStoreUpdateOffer.fetch(
         pageURL: pageURL, itemIdentifier: itemIdentifier,
-        bundleIdentifiers: AppStoreUpdateCheckerOperation.lookupBundleIdentifiers(
+        bundleIdentifiers: AppStoreUpdateChecker.lookupBundleIdentifiers(
           for: app.bundleIdentifier),
         version: targetVersion, session: session)
     }
@@ -163,9 +163,19 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
     }
   }
 
-  override func finish(with error: Error) {
-    guard !isCancelled else {
-      finish()
+  override func finish(with error: Error?) {
+    Task { @MainActor in self.finishOnMain(with: error) }
+  }
+
+  @MainActor private func finishOnMain(with error: Error? = nil) {
+    guard !isFinished else { return }
+    if let observerIdentifier {
+      CKDownloadQueue.shared().removeObserver(observerIdentifier)
+      self.observerIdentifier = nil
+    }
+    _ = artifacts.take()
+    guard let error, !isCancelled else {
+      super.finish(with: nil)
       return
     }
     let cause = error as NSError
@@ -178,20 +188,6 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
         cause: error is CancellationError
           ? LatestError.custom(title: "The App Store cancelled the download.", description: nil)
           : error))
-  }
-
-  override func finish() {
-    Task { @MainActor in self.finishOnMain() }
-  }
-
-  @MainActor private func finishOnMain() {
-    guard !isFinished else { return }
-    if let observerIdentifier {
-      CKDownloadQueue.shared().removeObserver(observerIdentifier)
-      self.observerIdentifier = nil
-    }
-    _ = artifacts.take()
-    super.finish()
   }
 
   private func preserveArtifacts(for download: SSDownload, snapshot: AppStoreDownloadSnapshot) {

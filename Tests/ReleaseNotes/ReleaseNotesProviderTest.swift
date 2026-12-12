@@ -13,6 +13,243 @@ import XCTest
 @testable import Latest
 
 final class ReleaseNotesProviderTest: XCTestCase {
+  func testLongHTMLHistoriesKeepTheSameSectionAndFormattingAsFullConversion() throws {
+    let url = URL(string: "https://example.org/releases/")!
+    let history = (1...80).map { index in
+      """
+      <h2>Release \(index).0</h2>
+      <h3>January 5, 2026</h3>
+      <p>Fixed <strong>crashes</strong> opening <a href="./\(index)">Café \(index)</a>.</p>
+      <ul><li>Improved file loading. \u{1F680}</li><li>Fixed a backup issue.</li></ul>
+      """
+    }.joined(separator: "\n")
+    let hidden = "<!-- <h2>11.0</h2> --><script>const x = '<h2>11.0</h2>'</script>"
+    let navigation = "<h3>Versions 11.0 10.0 9.0 8.0</h3><p>Supports version 11.0 and newer.</p>"
+    for page in [
+      hidden + history, navigation + history, "<main>\(history)</main>",
+      history.replacingOccurrences(of: "Release 11.0", with: "<span>Release</span> 11.0"),
+      history.replacingOccurrences(of: "Release 11.0", with: "Release 1&#49;.0"),
+      history.replacingOccurrences(of: "<h2>", with: "<h2 class='title'>"),
+    ] {
+      let converted = try XCTUnwrap(ReleaseNotesDocument.markdown(fromHTML: page, baseURL: url))
+      for version in ["1.0", "11.0", "78.0.0", "80.0"] {
+        let expected = try XCTUnwrap(
+          ReleaseNotesMarkup.relevantText(
+            from: converted, version: version, allowFirstSectionFallback: false))
+        let selected = ReleaseNotesMarkup.relevantChangelogText(
+          fromHTML: page, version: version, pageURL: url, allowFirstSectionFallback: false)
+        XCTAssertEqual(selected, expected, version)
+        XCTAssertTrue(expected.contains("**crashes**"))
+        XCTAssertTrue(expected.contains("https://example.org/releases/"))
+      }
+    }
+  }
+
+  func testSpecializedParsersRequireAWholeDomain() {
+    for host in [
+      "support.ZOOM.com", "www.navicat.com", "zed.dev.", "chromereleases.googleblog.com",
+    ] {
+      XCTAssertTrue(
+        ReleaseNotesMarkup.usesSourceSpecificTextExtraction(for: URL(string: "https://\(host)/")!),
+        host)
+    }
+    for host in [
+      "unrelated-zoom.com", "zed.dev.example", "notnavicat.com",
+      "chromereleases.googleblog.com.evil",
+    ] {
+      XCTAssertFalse(
+        ReleaseNotesMarkup.usesSourceSpecificTextExtraction(for: URL(string: "https://\(host)/")!),
+        host)
+    }
+    let mobile =
+      "<article><h2>1.2 Mobile</h2><p>Added a preview for testing mobile layouts.</p></article>"
+    XCTAssertEqual(
+      ReleaseNotesMarkup.releaseContentHTML(
+        fromHTML: mobile, version: "1.2", pageURL: URL(string: "https://notobsidian.md/notes")!),
+      mobile)
+  }
+
+  func testReleaseLinksIgnoreHiddenAndUnrelatedMarkup() throws {
+    let base = URL(string: "https://example.org/changelog/")!
+    let hidden = #"<a href="https://wrong.example/changelog/1.2">Desktop 1.2</a>"#
+    let decoys = """
+      <!-- \(hidden) -->
+      <script>const example = '\(hidden)'</script>
+      <style>/* https://wrong.example/changelog/1.2 */</style>
+      <noscript>\(hidden)</noscript>
+      <svg>\(hidden)</svg>
+      <div title='\(hidden)'>Fixed the preview</div>
+      <a data-href="/changelog/unrelated">Desktop 1.2</a>
+      """
+    XCTAssertNil(ReleaseNotesMarkup.firstReleaseNotesURL(in: decoys, baseURL: base))
+    XCTAssertNil(
+      ReleaseNotesMarkup.linkedChangelogURL(fromHTML: decoys, version: "1.2", pageURL: base))
+    let html =
+      decoys + """
+        <a title='x > y' href=mobile>Mobile v1.2</a>
+        <a href="desktop/1.20">Desktop 1.20</a>
+        <A download data-src="ignore" HREF = 'desktop?a=1&amp;b=2'><strong>Desktop</strong> v1.&#50;</A>
+        """
+    XCTAssertEqual(
+      ReleaseNotesMarkup.firstReleaseNotesURL(in: html, baseURL: base),
+      base.appending(component: "mobile"))
+    XCTAssertEqual(
+      ReleaseNotesMarkup.linkedChangelogURL(fromHTML: html, version: "1.2.0", pageURL: base),
+      URL(string: "https://example.org/changelog/desktop?a=1&b=2"))
+  }
+
+  func testRawReleaseLinksRetainMarkdownAndVisibleHTMLFallbacks() {
+    let url = "https://example.org/release/1.2"
+    for text in [
+      "Read <\(url)>", "[More](\(url))", "<p>More at \(url).</p>", "<!-- hidden -->\(url)",
+    ] {
+      XCTAssertEqual(
+        ReleaseNotesMarkup.firstReleaseNotesURL(in: text, baseURL: nil)?.absoluteString, url)
+    }
+    XCTAssertNil(
+      ReleaseNotesMarkup.firstReleaseNotesURL(
+        in: #"<img src="https://example.org/release/1.2/icon.png">"#, baseURL: nil))
+  }
+
+  func testReleaseLinksSkipUnfetchableURLsAndKeepUnquotedTrailingSlashes() {
+    let page = URL(string: "https://example.org/")!
+    let html = """
+      <a href="http://example.org/releases/1.2">Desktop 1.2</a>
+      <a href="https://someone@example.org/releases/1.2">Desktop 1.2</a>
+      <a href=/changelog/1.2/>Desktop 1.2</a>
+      """
+    let expected = URL(string: "https://example.org/changelog/1.2/")
+    XCTAssertEqual(ReleaseNotesMarkup.firstReleaseNotesURL(in: html, baseURL: page), expected)
+    XCTAssertEqual(
+      ReleaseNotesMarkup.linkedChangelogURL(fromHTML: html, version: "1.2", pageURL: page),
+      expected)
+  }
+
+  func testHTMLRenderingRemovesCompleteHiddenSubtreesAndPreservesVisibleMarkup() {
+    let html = """
+      <p title="<script>">First change</p>
+      <script>ignore()</script>
+      <svg><svg>icon</svg><p>Not release notes</p></svg>
+      <p>Last change</p><script>unfinished
+      """
+    XCTAssertEqual(ReleaseNotesDocument.markdown(fromHTML: html), "First change\n\nLast change")
+  }
+
+  func testGitHubReleaseBodyRequiresAnActualSelectorAttribute() {
+    let markup = """
+      <div title='data-test-selector="body-content"'>Wrong</div>
+      <div data-data-test-selector="body-content">Wrong</div>
+      <div DATA-TEST-SELECTOR=body-content>Real notes</div>
+      """
+    XCTAssertEqual(ReleaseNotesRemote.githubReleaseBodyHTML(fromHTML: markup), "Real notes")
+  }
+
+  func testBodylessLatestGitHubReleaseFallsBackToVerifiedTagAndReusesThePage() async throws {
+    let api = URL(string: "https://api.github.com/repos/example/editor/releases/latest")!
+    let page = URL(string: "https://github.com/example/editor/releases/tag/v1.4.4")!
+    let loader = FixtureNotesTransport([
+      api: (200, #"{"tag_name":"v1.4.4","body":null}"#),
+      page: (
+        200,
+        #"<div data-test-selector="body-content"><p>Repaired PDF export for large documents.</p></div>"#
+      ),
+    ])
+    let remote = ReleaseNotesRemote(loader: loader)
+    for _ in 0..<2 {
+      let result = await remote.githubReleaseNotes(
+        from: api, relevantVersion: "1.4.4", fallbackHTML: nil)
+      let notes = try result.get()
+      XCTAssertEqual(notes.quality, .genuine)
+      XCTAssertEqual(notes.provenance, .githubRelease)
+      XCTAssertTrue(notes.content.string.contains("Repaired PDF export"))
+    }
+    let requests = await loader.requests
+    XCTAssertEqual(requests.compactMap(\.url), [api, page])
+    XCTAssertEqual(
+      requests.first?.value(forHTTPHeaderField: "Accept"), "application/vnd.github+json")
+  }
+
+  func testMismatchedAndMissingGitHubTagsNeverDisplayUnrelatedReleaseNotes() async throws {
+    let api = URL(string: "https://api.github.com/repos/example/editor/releases/latest")!
+    for status in [200, 404] {
+      let loader = FixtureNotesTransport([
+        api: (status, #"{"tag_name":"v42.0","body":"Unrelated release added video export."}"#)
+      ])
+      let result = await ReleaseNotesRemote(loader: loader).githubReleaseNotes(
+        from: api, relevantVersion: "1.4.4",
+        fallbackHTML: "<p>Fixed intermittent clipboard failures in the editor.</p>")
+      let notes = try result.get()
+      XCTAssertEqual(notes.quality, .degraded)
+      XCTAssertEqual(notes.provenance, .bundledFallback)
+      XCTAssertTrue(notes.content.string.contains("clipboard failures"))
+      XCTAssertFalse(notes.content.string.contains("video export"))
+      let requests = await loader.requests
+      XCTAssertEqual(requests.compactMap(\.url), [api])
+    }
+  }
+
+  func testChangelogResolvesTheMatchingLinkedPageAndDeduplicatesCandidates() async throws {
+    let index = URL(string: "https://example.invalid/notes/")!
+    let release = URL(string: "https://example.invalid/notes/1.4.4")!
+    let expected =
+      "<article><h2>Version 1.4.4</h2><p>Improved recovery for large projects.</p></article>"
+    let loader = FixtureNotesTransport([
+      index: (200, #"<a href="1.4.40">1.4.40</a><a href="1.4.4">1.4.4</a>"#),
+      release: (200, expected + "<article><h2>1.4.3</h2><p>Older changes.</p></article>"),
+    ])
+    let result = await ReleaseNotesRemote(loader: loader).fetchChangelogContent(
+      from: [index, index], versionPrefix: "1.4.4", allowsLatestFallback: false)
+    XCTAssertEqual(result?.baseURL, release)
+    XCTAssertEqual(result?.text, expected)
+    let requests = await loader.requests
+    XCTAssertEqual(requests.compactMap(\.url), [index, release])
+  }
+
+  @MainActor
+  func testProviderUsesPrimaryGitHubContentWithoutLoadingCatalogFallback() async throws {
+    let api = URL(string: "https://api.github.com/repos/example/editor/releases/tags/v1.4.4")!
+    let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let loader = FixtureNotesTransport([
+      api: (
+        200, #"{"name":"v1.4.4","body":"v1.4.4\n\nFixed a crash when saving an unsaved document."}"#
+      )
+    ])
+    let provider = ReleaseNotesProvider(
+      persistentCache: ReleaseNotesPersistentCache(directoryURL: directory),
+      remote: ReleaseNotesRemote(loader: loader))
+    let app = makeReleaseNotesApp(releaseNotes: .githubRelease(apiURL: api, fallbackHTML: nil))
+    let content = try await releaseNotes(for: app, provider: provider)
+    let cached = try await releaseNotes(for: app, provider: provider)
+    XCTAssertTrue(content === cached)
+    XCTAssertTrue(content.string.contains("unsaved document"))
+    XCTAssertEqual(content.string.components(separatedBy: "v1.4.4").count, 2)
+    let requests = await loader.requests
+    XCTAssertEqual(requests.compactMap(\.url), [api])
+  }
+
+  @MainActor
+  func testWebLoaderRejectsNonWebSourcesAndLocalRedirects() async throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).html")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try "<script>window.location='about:blank'</script>".write(
+      to: file, atomically: true, encoding: .utf8)
+    let loader = WebContentLoader()
+    defer { loader.cancel() }
+    for source in [URL(string: "data:text/html,unrelated")!, file] {
+      let completed = expectation(description: "Unrelated navigation rejected")
+      loader.load(from: source) { result in
+        guard case .failure(let error) = result else {
+          completed.fulfill()
+          return XCTFail("Loaded a document outside the requested notes")
+        }
+        XCTAssertEqual(error as? ReleaseNotesFetchError, .invalidResponse)
+        completed.fulfill()
+      }
+      await fulfillment(of: [completed], timeout: 3)
+    }
+  }
+
   @MainActor
   func testCancelledWebExtractionCannotPublishOlderAcceptedContent() async throws {
     let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).html")
@@ -27,7 +264,7 @@ final class ReleaseNotesProviderTest: XCTestCase {
     var contents = [String]()
     let loader = WebContentLoader()
     defer { loader.cancel() }
-    loader.load(from: file, acceptsContent: { await gate.accept($0) }) { result in
+    loader.load(from: file, extractContent: { await gate.extract($0) }) { result in
       switch result {
       case .success(let html): contents.append(html)
       case .failure(let error): XCTFail("Local page failed: \(error)")
@@ -41,8 +278,57 @@ final class ReleaseNotesProviderTest: XCTestCase {
       contents.isEmpty, "An extraction cancelled by a newer mutation must not finish the load")
     await gate.resumeReplacement()
     await fulfillment(of: [completed], timeout: 2)
-    XCTAssertEqual(contents.count, 1)
-    XCTAssertTrue(contents.first?.contains(">Replacement notes.</p>") == true)
+    XCTAssertEqual(contents, ["Replacement"])
+  }
+
+  @MainActor
+  func testWebLoaderNoticesAChangeToAnExistingTextNode() async throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).html")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try """
+    <html><body><p id="notes">Loading.</p><script>
+    setTimeout(function() { document.getElementById('notes').firstChild.nodeValue = 'Ready.'; }, 600);
+    </script></body></html>
+    """.write(to: file, atomically: true, encoding: .utf8)
+    let completed = expectation(description: "Accept the changed text node")
+    let loader = WebContentLoader()
+    defer { loader.cancel() }
+    loader.load(
+      from: file,
+      extractContent: { html in
+        html.contains(">Ready.</p>") ? "Ready." : nil
+      }
+    ) { result in
+      XCTAssertEqual(try? result.get(), "Ready.")
+      completed.fulfill()
+    }
+    await fulfillment(of: [completed], timeout: 3)
+  }
+
+  @MainActor
+  func testWebLoaderRejectsOversizedDOMBeforeExtraction() async throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).html")
+    defer { try? FileManager.default.removeItem(at: file) }
+    let loader = WebContentLoader(maximumMarkupSize: 1024)
+    for body in [String(repeating: "A", count: 1050), String(repeating: "中", count: 450)] {
+      try "<html><body>\(body)</body></html>".write(to: file, atomically: true, encoding: .utf8)
+      let completed = expectation(description: "Reject oversized DOM")
+      loader.load(
+        from: file,
+        extractContent: { _ in
+          XCTFail("An oversized DOM must never reach the extractor")
+          return nil
+        }
+      ) { result in
+        if case .failure(let error) = result {
+          XCTAssertEqual(error as? ReleaseNotesFetchError, .oversized)
+        } else {
+          XCTFail("Expected size error")
+        }
+        completed.fulfill()
+      }
+      await fulfillment(of: [completed], timeout: 3)
+    }
   }
 
   @MainActor
@@ -262,9 +548,41 @@ final class ReleaseNotesProviderTest: XCTestCase {
 
   func testReleaseNotesProviderBuildsGitHubWebURLFromAPIURL() throws {
     let apiURL = URL(string: "https://api.github.com/repos/usebruno/bruno/releases/tags/v3.4.2")!
-    let webURL = try XCTUnwrap(ReleaseNotesProvider.githubReleaseWebURL(fromAPIURL: apiURL))
+    let webURL = try XCTUnwrap(ReleaseNotesRemote.githubReleaseWebURL(fromAPIURL: apiURL))
 
     XCTAssertEqual(webURL.absoluteString, "https://github.com/usebruno/bruno/releases/tag/v3.4.2")
+  }
+
+  func testGitHubReleaseFallbackKeepsTheWholeTagAndEscapesURLDelimiters() throws {
+    for tag in ["channel/v1%232", "channel%2Fv1%232"] {
+      let api = URL(string: "https://api.github.com/repos/example/app/releases/tags/\(tag)")!
+      let result = try XCTUnwrap(ReleaseNotesRemote.githubReleaseWebURL(fromAPIURL: api))
+      XCTAssertEqual(
+        result.absoluteString, "https://github.com/example/app/releases/tag/channel%2Fv1%232")
+      XCTAssertNil(result.fragment)
+    }
+  }
+
+  func testGitHubBodySkipsCommentedAndUnrelatedTagsAndKeepsQuotedAttributes() {
+    let body = #"<div title="a > b">Fix</div><!-- </div> --><div-note>More</div-note>"#
+    let html =
+      #"<div data-test-selector = 'body-content' title="a > b">\#(body)</div><div>Assets</div>"#
+    XCTAssertEqual(ReleaseNotesRemote.githubReleaseBodyHTML(fromHTML: html), body)
+    XCTAssertNil(ReleaseNotesRemote.githubReleaseBodyHTML(fromHTML: String(html.prefix(70))))
+  }
+
+  func testGitHubBodyIgnoresHiddenMarkersAndFindsANestedRelease() {
+    let body = #"<div data-test-selector="body-content">Hidden example</div>"#
+    let page = """
+      <!-- \(body) -->
+      <script>const html = '\(body)'</script>
+      <div class="wrapper">
+        <div data-test-selector='body-content'>Fixed the preview. <div>Details</div></div>
+      </div>
+      """
+    XCTAssertEqual(
+      ReleaseNotesRemote.githubReleaseBodyHTML(fromHTML: page),
+      "Fixed the preview. <div>Details</div>")
   }
 
   func testReleaseNotesProviderExtractsGitHubReleaseBodyHTML() throws {
@@ -281,7 +599,7 @@ final class ReleaseNotesProviderTest: XCTestCase {
       </main>
       """
 
-    let body = try XCTUnwrap(ReleaseNotesProvider.githubReleaseBodyHTML(fromHTML: html))
+    let body = try XCTUnwrap(ReleaseNotesRemote.githubReleaseBodyHTML(fromHTML: html))
     let string = try ReleaseNotesMarkup.attributedString(
       from: body,
       baseURL: URL(string: "https://github.com/telegramdesktop/tdesktop/releases/tag/v6.9.2")!,
@@ -300,7 +618,7 @@ final class ReleaseNotesProviderTest: XCTestCase {
       </div>
       """
 
-    let body = try XCTUnwrap(ReleaseNotesProvider.githubReleaseBodyHTML(fromHTML: html))
+    let body = try XCTUnwrap(ReleaseNotesRemote.githubReleaseBodyHTML(fromHTML: html))
     let url = try XCTUnwrap(
       ReleaseNotesMarkup.firstReleaseNotesURL(
         in: body,
@@ -459,10 +777,39 @@ final class ReleaseNotesProviderTest: XCTestCase {
 
 }
 
+private actor FixtureNotesTransport: ReleaseNotesHTTPDataLoading {
+  private let responses: [URL: (Int, String)]
+  private(set) var requests = [URLRequest]()
+
+  init(_ responses: [URL: (Int, String)]) { self.responses = responses }
+
+  func load(_ request: URLRequest, maximumResponseSize: Int) async throws
+    -> ReleaseNotesFetchResponse
+  {
+    requests.append(request)
+    let url = try XCTUnwrap(request.url)
+    guard let (status, body) = responses[url] else {
+      XCTFail("Unexpected request to \(url)")
+      throw ReleaseNotesFetchError.invalidResponse
+    }
+    let data = Data(body.utf8)
+    XCTAssertLessThanOrEqual(data.count, maximumResponseSize)
+    let response = try XCTUnwrap(
+      HTTPURLResponse(
+        url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "text/html"])
+    )
+    return ReleaseNotesFetchResponse(data: data, response: response)
+  }
+}
+
 @MainActor
 private final class DeferredNotesProvider: ReleaseNotesProviding {
   var completions = [ReleaseNotesProvider.Completion]()
-  func releaseNotes(for app: App, with completion: @escaping ReleaseNotesProvider.Completion) {
+  func cancel() {}
+  func releaseNotes(
+    for app: App, cacheKey: ReleaseNotesCacheKey?,
+    with completion: @escaping ReleaseNotesProvider.Completion
+  ) {
     completions.append(completion)
   }
 }
@@ -472,10 +819,10 @@ private actor WebContentAcceptanceGate {
     description: "Original snapshot waiting for acceptance")
   nonisolated let replacementRead = XCTestExpectation(
     description: "Replacement snapshot waiting for acceptance")
-  private var original: CheckedContinuation<Bool, Never>?
-  private var replacement: CheckedContinuation<Bool, Never>?
+  private var original: CheckedContinuation<String, Never>?
+  private var replacement: CheckedContinuation<String, Never>?
 
-  func accept(_ html: String) async -> Bool {
+  func extract(_ html: String) async -> String {
     await withCheckedContinuation { continuation in
       if html.contains(">Original notes.</p>") {
         original = continuation
@@ -488,11 +835,11 @@ private actor WebContentAcceptanceGate {
   }
 
   func resumeOriginal() {
-    original?.resume(returning: true)
+    original?.resume(returning: "Original")
     original = nil
   }
   func resumeReplacement() {
-    replacement?.resume(returning: true)
+    replacement?.resume(returning: "Replacement")
     replacement = nil
   }
 }

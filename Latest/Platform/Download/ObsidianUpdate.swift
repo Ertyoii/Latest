@@ -16,26 +16,35 @@ enum ObsidianUpdate {
     }
   }
 
-  private struct Manifest: Decodable {
-    let stable: Release
-    let beta: Release?
+  private struct Manifest: DecodableWithConfiguration {
+    let selected: Release
     private enum CodingKeys: String, CodingKey { case beta }
 
-    init(from decoder: Decoder) throws {
-      stable = try Release(from: decoder)
-      beta = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(
-        Release.self, forKey: .beta)
+    init(from decoder: Decoder, configuration includesEarlyAccess: Bool) throws {
+      if includesEarlyAccess,
+        var beta = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(
+          Release.self, forKey: .beta)
+      {
+        beta.isEarlyAccess = true
+        selected = beta
+      } else {
+        selected = try Release(from: decoder)
+      }
     }
   }
 
   /// Follow Obsidian's explicit user preference, never infer a beta opt-in from version numbers.
   static func release(from data: Data, includesEarlyAccess: Bool) throws -> Release {
-    let manifest = try JSONDecoder().decode(Manifest.self, from: data)
-    if includesEarlyAccess, var beta = manifest.beta {
-      beta.isEarlyAccess = true
-      return beta
-    }
-    return manifest.stable
+    try JSONDecoder().decode(Manifest.self, from: data, configuration: includesEarlyAccess).selected
+  }
+
+  static func includesEarlyAccess(settingsURL: URL) -> Bool {
+    struct Settings: Decodable { let insider: Bool }
+    guard
+      let settings = BoundedFile.read(
+        settingsURL, maximumSize: 4 * 1_024 * 1_024, followSymlinks: true)
+    else { return false }
+    return (try? JSONDecoder().decode(Settings.self, from: settings).insider) == true
   }
 
   static func check(_ bundle: App.Bundle) async throws -> App.Update {
@@ -46,17 +55,16 @@ enum ObsidianUpdate {
       )!,
       cachePolicy: .reloadIgnoringLocalCacheData)
     request.timeoutInterval = 30
-    let (data, response) = try await URLSession.shared.data(for: request)
-    guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 65_536 else {
-      throw AppDownloadError.invalidMetadata
-    }
-    let settingsURL = FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent("Library/Application Support/obsidian/obsidian.json")
-    let settings = (try? Data(contentsOf: settingsURL)).flatMap {
-      (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
-    }
+    let data = try await AppDownloadSource.metadata(for: request, maximumSize: 65_536)
+    try Task.checkCancellation()
+    let settingsURL = URL.applicationSupportDirectory
+      .appending(path: "obsidian/obsidian.json", directoryHint: .notDirectory)
     let release = try release(
-      from: data, includesEarlyAccess: settings?["insider"] as? Bool == true)
+      from: data, includesEarlyAccess: includesEarlyAccess(settingsURL: settingsURL))
+    return try update(for: bundle, release: release)
+  }
+
+  static func update(for bundle: App.Bundle, release: Release) throws -> App.Update {
     let version = Version(versionNumber: release.latestVersion, buildNumber: nil)
     let compatible = try installerIsCompatible(bundle, with: release)
     let canInstall = compatible && !release.isEarlyAccess
@@ -86,11 +94,12 @@ enum ObsidianUpdate {
   }
 
   static func installerIsCompatible(_ bundle: App.Bundle, with release: Release) throws -> Bool {
-    let plist = try Data(contentsOf: bundle.fileURL.appendingPathComponent("Contents/Info.plist"))
-    let information =
-      try PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any]
-    let installer = Version(
-      versionNumber: information?["CFBundleShortVersionString"] as? String, buildNumber: nil)
+    guard let information = Bundle.infoDictionary(forAppAt: bundle.fileURL),
+      let number = information["CFBundleShortVersionString"] as? String
+    else {
+      throw AppDownloadError.invalidMetadata
+    }
+    let installer = Version(versionNumber: number, buildNumber: nil)
     let minimum = Version(versionNumber: release.minimumVersion, buildNumber: nil)
     return [.samePrecedence, .newer].contains(installer.comparisonForUpdate(to: minimum))
   }
@@ -144,8 +153,8 @@ final class ObsidianUpdateOperation: DownloadUpdateOperation, @unchecked Sendabl
     guard InstalledAppVersion.asarVersion(at: payload) == release.latestVersion else {
       throw AppDownloadError.versionMismatch
     }
-    let support = manager.homeDirectoryForCurrentUser.appendingPathComponent(
-      "Library/Application Support/obsidian")
+    let support = URL.applicationSupportDirectory.appending(
+      component: "obsidian", directoryHint: .isDirectory)
     let stage = support.appendingPathComponent(".latest-update-" + UUID().uuidString)
     try manager.createDirectory(at: stage, withIntermediateDirectories: true)
     defer { Self.removeStageUnlessRecoveryIsNeeded(stage) }
@@ -156,6 +165,7 @@ final class ObsidianUpdateOperation: DownloadUpdateOperation, @unchecked Sendabl
       // The vendor may have completed the same update while Latest was downloading.
       if InstalledAppVersion.asarVersion(at: target) == release.latestVersion { return }
       guard let current = BundleCollector.collectBundle(at: app.fileURL),
+        current.bundleIdentifier == app.bundleIdentifier,
         current.version.comparisonForUpdate(to: version) == .older,
         try ObsidianUpdate.installerIsCompatible(current, with: release)
       else { throw AppDownloadError.versionMismatch }

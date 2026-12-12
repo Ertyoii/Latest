@@ -6,26 +6,25 @@ import Observation
 import SwiftUI
 
 struct UpdatesScrollList: View {
-  @ObservedObject var viewModel: UpdatesListViewModel
-  let showsSupportStatusOverride: Bool?
+  let viewModel: UpdatesListViewModel
   let focus: FocusState<SidebarFocus?>.Binding
   @State private var navigation = SidebarScrollState()
   @Environment(\.controlActiveState) private var controlActiveState
 
   var body: some View {
+    let rows = viewModel.visibleRows
     SidebarScrollingViewport(viewModel: viewModel, navigation: navigation) {
       LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-        ForEach(viewModel.snapshot.sections) { group in
+        ForEach(rows.sections) { group in
           Section {
             Color.clear.frame(height: VisualMetrics.sectionHeaderSpacing)
               .accessibilityHidden(true)
             ForEach(group.apps, id: \.identifier) { app in
               UpdatesScrollRow(
-                app: app, viewModel: viewModel,
-                showsSupportStatus: showsSupportStatusOverride ?? true,
+                viewModel: viewModel,
                 focus: focus,
-                selection: navigation.selection(for: app),
-                select: { select($0, keyboard: false) }
+                selection: navigation.row(for: app),
+                navigation: navigation
               )
             }
           } header: {
@@ -62,8 +61,8 @@ struct UpdatesScrollList: View {
         MigrationTelemetry.shared.beginSidebarScroll()
       }
     }
-    .onChange(of: viewModel.snapshotRevision, initial: true) { _, _ in
-      navigation.apply(snapshot: viewModel.snapshot)
+    .onChange(of: ObjectIdentifier(rows), initial: true) { _, _ in
+      navigation.apply(rows: rows)
       navigation.synchronize(viewModel.selectedApp?.identifier)
       let maximum = max(0, navigation.layout.contentHeight - navigation.viewport.height)
       if navigation.viewport.minY > maximum {
@@ -82,17 +81,19 @@ struct UpdatesScrollList: View {
 
   private func moveSelection(down: Bool) {
     let snapshot = viewModel.snapshot
+    // A query or check can replace the data before SwiftUI delivers onChange.
+    navigation.apply(rows: snapshot.rows)
     let current = viewModel.selectedApp.flatMap { snapshot.firstIndex(of: $0) }
     var index = current.map { $0 + (down ? 1 : -1) } ?? 0
     while snapshot.entries.indices.contains(index) {
       if case .app(let app) = snapshot.entries[index] {
-        moveSelection(to: app, row: navigation.layout.frames[index])
+        moveSelection(to: app, row: navigation.layout.frame(forAppAt: index))
         return
       }
       index += current == nil || down ? 1 : -1
     }
     if let current, case .app(let app) = snapshot.entries[current] {
-      moveSelection(to: app, row: navigation.layout.frames[current])
+      moveSelection(to: app, row: navigation.layout.frame(forAppAt: current))
     }
   }
 
@@ -102,7 +103,8 @@ struct UpdatesScrollList: View {
     var transaction = Transaction(animation: nil)
     transaction.disablesAnimations = true
     withTransaction(transaction) {
-      select(app, keyboard: true)
+      navigation.synchronize(app.identifier)
+      viewModel.select(app, isKeyboardSelection: true)
       let target = navigation.scrollOffset(for: row, viewport: navigation.viewport)
       if abs(target - navigation.viewport.minY) > 0.5 { scroll(to: target) }
     }
@@ -113,10 +115,6 @@ struct UpdatesScrollList: View {
     navigation.position.scrollTo(y: y)
   }
 
-  private func select(_ app: App, keyboard: Bool) {
-    navigation.synchronize(app.identifier)
-    viewModel.select(app, isKeyboardSelection: keyboard)
-  }
 }
 
 // Selection and ScrollPosition invalidate only this viewport. The lazy
@@ -155,35 +153,44 @@ private struct SidebarScrollingViewport<Content: View>: View {
 }
 
 /// Keep scroll geometry out of SwiftUI invalidation. Selection updates only
-/// two rows; the dictionary is bounded by the snapshot.
+/// the old and new rows.
 @MainActor
 @Observable
 private final class SidebarScrollState {
   var position = ScrollPosition()
   @ObservationIgnored private var emphasized = false
   @ObservationIgnored var viewport = CGRect.zero
-  @ObservationIgnored private(set) var layout = SidebarLayout(entries: [])
-  @ObservationIgnored private var selections: [App.Bundle.Identifier: UpdateRowSelection] = [:]
+  @ObservationIgnored private(set) var layout = SidebarLayout(sections: [])
+  @ObservationIgnored private weak var currentRows: AppListSnapshot.Rows?
+  // LazyVStack can reuse a mounted row when a search briefly hides its path.
+  // Keep that row addressable for as long as SwiftUI keeps it alive.
+  private struct RowReference {
+    weak var state: UpdateRowState?
+  }
+  @ObservationIgnored private var rowStates: [App.Bundle.Identifier: RowReference] = [:]
   @ObservationIgnored private var selected: App.Bundle.Identifier?
 
-  func selection(for app: App) -> UpdateRowSelection {
-    if let selection = selections[app.identifier] { return selection }
-    let selection = UpdateRowSelection()
+  func row(for app: App) -> UpdateRowState {
+    if let selection = rowStates[app.identifier]?.state { return selection }
+    let selection = UpdateRowState(app: currentRows?.app(withIdentifier: app.identifier) ?? app)
     selection.style =
       selected == app.identifier
       ? (emphasized ? .active : .inactive) : .unselected
-    selections[app.identifier] = selection
+    rowStates[app.identifier] = RowReference(state: selection)
     return selection
   }
 
-  func apply(snapshot: AppListSnapshot) {
-    layout = SidebarLayout(entries: snapshot.entries)
-    let identifiers = Set(
-      snapshot.entries.compactMap { entry in
-        if case .app(let app) = entry { return app.identifier }
-        return nil
-      })
-    selections = selections.filter { identifiers.contains($0.key) }
+  func apply(rows: AppListSnapshot.Rows) {
+    guard currentRows !== rows else { return }
+    currentRows = rows
+    layout = SidebarLayout(sections: rows.sections)
+    for (path, reference) in rowStates {
+      guard let row = reference.state else {
+        rowStates.removeValue(forKey: path)
+        continue
+      }
+      if let app = rows.app(withIdentifier: path) { row.refresh(with: app) }
+    }
   }
 
   func scrollOffset(for row: CGRect, viewport: CGRect) -> CGFloat {
@@ -200,7 +207,7 @@ private final class SidebarScrollState {
 
   func synchronize(_ identifier: App.Bundle.Identifier?) {
     guard selected != identifier else { return }
-    if let selected { selections[selected]?.style = .unselected }
+    if let selected { rowStates[selected]?.state?.style = .unselected }
     selected = identifier
     updateSelectionStyle()
   }
@@ -212,48 +219,26 @@ private final class SidebarScrollState {
   }
 
   private func updateSelectionStyle() {
-    if let selected { selections[selected]?.style = emphasized ? .active : .inactive }
+    if let selected { rowStates[selected]?.state?.style = emphasized ? .active : .inactive }
   }
 }
 
 private struct UpdatesScrollRow: View {
-  // App equality omits remote metadata. Observe the snapshot directly so a
-  // path-identified row reads current metadata even when ForEach reuses it.
-  @ObservedObject var viewModel: UpdatesListViewModel
+  let viewModel: UpdatesListViewModel
   let focus: FocusState<SidebarFocus?>.Binding
-  let selection: UpdateRowSelection
-  let select: (App) -> Void
-  private let initialApp: App
-  private let showsSupportStatus: Bool
-  private var app: App {
-    viewModel.snapshot.app(withIdentifier: initialApp.identifier) ?? initialApp
-  }
+  let selection: UpdateRowState
+  let navigation: SidebarScrollState
   private var isSelected: Bool { selection.isSelected }
 
-  init(
-    app: App, viewModel: UpdatesListViewModel, showsSupportStatus: Bool,
-    focus: FocusState<SidebarFocus?>.Binding, selection: UpdateRowSelection,
-    select: @escaping (App) -> Void
-  ) {
-    self.initialApp = app
-    self.showsSupportStatus = showsSupportStatus
-    self._viewModel = ObservedObject(wrappedValue: viewModel)
-    self.focus = focus
-    self.selection = selection
-    self.select = select
-  }
-
   var body: some View {
-    let app = self.app
+    let app = selection.app
     let content = UpdateRowView(
-      app: app, selection: selection,
+      selection: selection,
       date: Self.dateFormatter.string(from: app.updateDate),
-      showsSupportStatus: showsSupportStatus, updating: viewModel.updating)
+      showsSupportStatus: viewModel.showsSupportStatus, updating: viewModel.updating)
     GeometryReader { geometry in
       ZStack {
         content
-          // Refresh metadata subscriptions without replacing the path-identified row.
-          .id(ObjectIdentifier(app))
           .frame(width: geometry.size.width, height: VisualMetrics.appRowHeight)
           .offset(x: 16)
           .background {
@@ -282,8 +267,12 @@ private struct UpdatesScrollRow: View {
   }
 
   private func selectApp() {
+    guard let app = viewModel.visibleRows.app(withIdentifier: selection.app.identifier) else {
+      return
+    }
     focus.wrappedValue = .list
-    select(app)
+    navigation.synchronize(app.identifier)
+    viewModel.select(app)
   }
 
   private static let dateFormatter: DateFormatter = {

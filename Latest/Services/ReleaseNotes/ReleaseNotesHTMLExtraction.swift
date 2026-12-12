@@ -5,125 +5,191 @@ import Foundation
 
 extension ReleaseNotesMarkup {
   static func releaseContentHTML(fromHTML html: String, version: String?, pageURL: URL) -> String? {
-    let isObsidianChangelog = pageURL.host?.localizedCaseInsensitiveContains("obsidian.md") == true
-    if isObsidianChangelog,
-      let article = Self.versionedReleaseArticleHTML(
-        fromHTML: html, version: version, preferredSuffix: "Desktop"),
-      Self.isUsefulReleaseNotesText(article, relevantVersion: version)
+    let isObsidianChangelog = pageURL.releaseNotesSite == .obsidian
+    if let article = Self.versionedReleaseArticleHTML(
+      fromHTML: html, version: version, prefersDesktop: isObsidianChangelog)
     {
       return article
     }
 
-    if let article = Self.versionedReleaseArticleHTML(fromHTML: html, version: version),
-      Self.isUsefulReleaseNotesText(article, relevantVersion: version)
-    {
-      return article
-    }
-
-    if isObsidianChangelog,
+    guard isObsidianChangelog,
       !Self.isObsidianChangelogIndex(pageURL),
-      let content = Self.firstHTMLBlock(in: html, tagName: "div", marker: #"class="typeset"#),
-      Self.isUsefulReleaseNotesText(content, relevantVersion: version)
-    {
-      return content
-    }
-
-    return nil
+      let element = Self.firstElement(in: html, tag: .div, withAttribute: ("class", "typeset"))
+    else { return nil }
+    let content = String(html[element.range])
+    return Self.isUsefulReleaseNotesText(content, relevantVersion: version) ? content : nil
   }
 
   static func plainText(fromHTML html: String) -> String? {
-    var text = html
-
-    text = replacingMatches(in: text, matching: Regexes.omittedElements, with: "\n")
-    text = replacingMatches(in: text, matching: Regexes.lineBreak, with: "\n")
-    text = replacingMatches(in: text, matching: Regexes.listItem, with: "\n- ")
-    text = replacingMatches(in: text, matching: Regexes.blockOpening, with: "\n")
-    text = replacingMatches(in: text, matching: Regexes.blockClosing, with: "\n")
-    text = replacingMatches(in: text, matching: Regexes.anyTag, with: " ")
-    text = Self.decodingHTMLEntities(in: text)
-    text = text.replacingOccurrences(of: "\u{00a0}", with: " ")
-
-    let lines = text.components(separatedBy: .newlines).compactMap { line -> String? in
-      let trimmedLine = replacingMatches(
-        in: line.trimmingCharacters(in: .whitespacesAndNewlines),
-        matching: Regexes.repeatedWhitespace,
-        with: " "
-      )
-      return trimmedLine.isEmpty ? nil : trimmedLine
+    guard html.utf8.contains(UInt8(ascii: "<")) else { return normalizedText(html) }
+    var source = html
+    source.makeContiguousUTF8()
+    let bytes = source.utf8Span.span
+    var scanner = HTMLScanner()
+    var text = [UInt8]()
+    text.reserveCapacity(bytes.count)
+    var cursor = 0
+    while let token = scanner.next(in: bytes) {
+      bytes.extracting(cursor..<token.range.lowerBound).withUnsafeBufferPointer {
+        text.append(contentsOf: $0)
+      }
+      cursor = token.range.upperBound
+      guard let tag = token.name(in: bytes) else {
+        text.append(token.omitted ? 10 : 32)
+        continue
+      }
+      switch tag {
+      case "http:", "https:":
+        // A Markdown autolink is visible text.
+        bytes.extracting(token.range).withUnsafeBufferPointer { text.append(contentsOf: $0) }
+      case "li" where !token.closing:
+        text.append(contentsOf: "\n- ".utf8)
+      case "br", "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section",
+        "article", "header", "footer", "table", "ul", "ol", "dl", "dt", "dd":
+        text.append(10)
+      default:
+        text.append(32)
+      }
     }
+    bytes.extracting(cursor...).withUnsafeBufferPointer { text.append(contentsOf: $0) }
+    return normalizedText(String(decoding: text, as: UTF8.self))
+  }
 
-    return lines.isEmpty ? nil : lines.joined(separator: "\n")
+  // Collapse repeated whitespace and blank lines without allocating and
+  // applying a regular expression for each line. Preserve single localized
+  // spaces, including the ideographic space.
+  private static func normalizedText(_ raw: String) -> String? {
+    let text = decodingHTMLEntities(in: raw)
+    var result = [UInt8]()
+    result.reserveCapacity(text.utf8.count)
+    func append(_ scalar: Unicode.Scalar) {
+      if scalar.isASCII {
+        result.append(UInt8(scalar.value))
+      } else {
+        result.append(contentsOf: scalar.utf8)
+      }
+    }
+    var pending: Unicode.Scalar?
+    for scalar in text.unicodeScalars {
+      let whitespace =
+        scalar.isASCII
+        ? scalar.value == 32 || (9...13).contains(scalar.value)
+        : scalar.properties.isWhitespace
+      if whitespace {
+        guard !result.isEmpty, pending != "\n" else { continue }
+        switch scalar.value {
+        case 10...13, 0x85, 0x2028, 0x2029: pending = "\n"
+        default: pending = pending == nil && scalar != "\u{00a0}" ? scalar : " "
+        }
+      } else {
+        if let pending { append(pending) }
+        pending = nil
+        append(scalar)
+      }
+    }
+    return result.isEmpty ? nil : String(decoding: result, as: UTF8.self)
   }
 
   static func firstReleaseNotesURL(in markup: String, baseURL: URL?) -> URL? {
-    if let hrefURL = Self.firstHrefURL(in: markup, baseURL: baseURL) {
-      return hrefURL
+    let visible: String
+    if markup.utf8.contains(UInt8(ascii: "<")) {
+      var source = markup
+      source.makeContiguousUTF8()
+      let bytes = source.utf8Span.span
+      var scanner = HTMLScanner()
+      while let token = scanner.next(in: bytes) {
+        guard token.isTag(.anchor, in: bytes), let href = token.attribute("href", in: bytes),
+          !href.isEmpty, let url = URL(string: href, relativeTo: baseURL)?.absoluteURL,
+          isReleaseNotesLink(url)
+        else { continue }
+        return url
+      }
+      guard let text = plainText(fromHTML: markup) else { return nil }
+      visible = text
+    } else {
+      visible = markup
     }
 
-    let range = NSRange(markup.startIndex..<markup.endIndex, in: markup)
-    for match in Regexes.firstRawURL.matches(in: markup, range: range) {
-      guard let matchRange = Range(match.range, in: markup) else { continue }
-      let urlString = String(markup[matchRange]).trimmingCharacters(
+    let range = NSRange(location: 0, length: visible.utf16.count)
+    var result: URL?
+    Regexes.firstRawURL.enumerateMatches(in: visible, range: range) { match, _, stop in
+      guard let match, let matchRange = Range(match.range, in: visible) else { return }
+      let urlString = String(visible[matchRange]).trimmingCharacters(
         in: CharacterSet(charactersIn: ".,;)"))
-      if let url = URL(string: urlString), isReleaseNotesLink(url) { return url }
+      if let url = URL(string: urlString), isReleaseNotesLink(url) {
+        result = url
+        stop.pointee = true
+      }
     }
-    return nil
+    return result
   }
 
   static func linkedChangelogURL(fromHTML html: String, version: String?, pageURL: URL) -> URL? {
     let candidates = versionCandidates(from: version)
     guard !candidates.isEmpty else { return nil }
-
-    let range = NSRange(html.startIndex..<html.endIndex, in: html)
-    let matches = Regexes.anchorWithLabel.matches(in: html, range: range)
-    var fallbackURL: URL?
-    var preferredURL: URL?
-
-    for match in matches {
-      guard let hrefRange = Range(match.range(at: 1), in: html),
-        let labelRange = Range(match.range(at: 2), in: html)
-      else {
+    let prefix = numericPrefix(of: candidates)
+    var source = html
+    source.makeContiguousUTF8()
+    let bytes = source.utf8Span.span
+    var scanner = HTMLScanner()
+    var fallback: URL?
+    var opening: HTMLToken?
+    while let token = scanner.next(in: bytes) {
+      guard token.isTag(.anchor, in: bytes) else { continue }
+      if !token.closing {
+        // In an unquoted href the final slash is part of the path.
+        opening = token
         continue
       }
-
-      let href = Self.decodingHTMLEntities(in: String(html[hrefRange]))
-      let labelHTML = String(html[labelRange])
-      let label = Self.plainText(fromHTML: labelHTML) ?? labelHTML
+      guard let start = opening else { continue }
+      opening = nil
+      if let prefix {
+        let body = bytes.extracting(start.range.lowerBound..<token.range.lowerBound)
+        guard body.withUnsafeBufferPointer({ mayContainVersion($0, prefix: prefix) }) else {
+          continue
+        }
+      }
+      guard let href = start.attribute("href", in: bytes), !href.isEmpty else { continue }
+      let label = bytes.extracting(start.range.upperBound..<token.range.lowerBound)
+        .withUnsafeBufferPointer {
+          plainText(fromHTML: String(decoding: $0, as: UTF8.self)) ?? ""
+        }
       let searchText = href + "\n" + label
-      guard
-        Self.lineContainsVersionCandidate(searchText, candidates: candidates)
-      else {
-        continue
-      }
-
-      guard let url = URL(string: href, relativeTo: pageURL)?.absoluteURL, isReleaseNotesLink(url)
-      else {
-        continue
-      }
-
-      if fallbackURL == nil {
-        fallbackURL = url
-      }
-
+      guard lineContainsVersionCandidate(searchText, candidates: candidates),
+        let url = URL(string: href, relativeTo: pageURL)?.absoluteURL, isReleaseNotesLink(url)
+      else { continue }
       if searchText.range(of: "desktop", options: [.caseInsensitive, .diacriticInsensitive]) != nil
       {
-        preferredURL = url
-        break
+        return url
       }
+      if fallback == nil { fallback = url }
     }
-
-    return preferredURL ?? fallbackURL
+    return fallback
   }
 
-  static func isReleaseNotesLink(_ url: URL) -> Bool {
-    guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return false }
+  static func numericPrefix(of candidates: [String]) -> [UInt8]? {
+    guard let shortest = candidates.last,
+      shortest.utf8.allSatisfy({ $0 == UInt8(ascii: ".") || (48...57).contains($0) }),
+      candidates.allSatisfy({ $0.hasPrefix(shortest) })
+    else { return nil }
+    return Array(shortest.utf8)
+  }
+
+  // Digits and dots survive tag stripping unchanged. An entity can
+  // encode a missing digit, so always decode those sections normally.
+  private static func mayContainVersion(_ bytes: UnsafeBufferPointer<UInt8>, prefix: [UInt8])
+    -> Bool
+  {
+    prefix.withUnsafeBufferPointer { bytes.containsBytes($0) } || bytes.contains(UInt8(ascii: "&"))
+  }
+
+  private static func isReleaseNotesLink(_ url: URL) -> Bool {
+    guard ReleaseNotesFetcher.permits(url) else { return false }
     let path = url.path.lowercased()
-    guard !path.contains("/pull/"), !path.contains("/issues/"), !path.contains("/compare/"),
-      !ReleaseNotesProviderConstants.downloadExtensions.contains(url.pathExtension.lowercased())
+    guard !path.contains("/pull/"), !path.contains("/issues/"), !path.contains("/compare/")
     else { return false }
-    return path.range(
-      of: #"(release|changelog|change-log|notes|whatsnew|what-s-new|updates)"#,
-      options: .regularExpression) != nil
+    return ["release", "changelog", "change-log", "notes", "whatsnew", "what-s-new", "updates"]
+      .contains { path.contains($0) }
   }
 
   static func isReactServerReference(_ text: String) -> Bool {
@@ -135,113 +201,89 @@ extension ReleaseNotesMarkup {
     return path == "changelog"
   }
 
+  /// Long appcast histories often consist of sibling headings and lists. Bound
+  /// XML conversion to the matching section, including the next release heading
+  /// so the normal Markdown selector can apply its existing boundary rules.
+  static func flatReleaseSection(in html: String, version: String) -> String? {
+    let candidates = versionCandidates(from: version)
+    guard let prefix = numericPrefix(of: candidates) else { return nil }
+    var source = html
+    source.makeContiguousUTF8()
+    let bytes = source.utf8Span.span
+    var scanner = HTMLScanner()
+    var containers = [String]()
+    var start: Int?
+    func section(through end: Int) -> String? {
+      guard let start else { return nil }
+      return bytes.extracting(start..<end).withUnsafeBufferPointer {
+        String(decoding: $0, as: UTF8.self)
+      }
+    }
+    while let token = scanner.next(in: bytes) {
+      if token.selfClosing || token.omitted { continue }
+      guard let level = token.headingLevel(in: bytes) else {
+        guard let tag = token.name(in: bytes) else { continue }
+        if tag == "br" || tag == "hr" || tag == "img" { continue }
+        if token.closing {
+          guard containers.popLast() == tag else { return nil }
+        } else {
+          guard containers.count < 64 else { return nil }
+          containers.append(tag)
+        }
+        continue
+      }
+      // Let the document parser handle nested, hidden and decorated headings.
+      guard containers.isEmpty, !token.closing, token.range.count == 4,
+        let close = scanner.next(in: bytes), close.closing,
+        close.headingLevel(in: bytes) == level
+      else { return nil }
+      let content = bytes.extracting(token.range.upperBound..<close.range.lowerBound)
+      if start == nil, !content.withUnsafeBufferPointer({ mayContainVersion($0, prefix: prefix) }) {
+        continue
+      }
+      let text = content.withUnsafeBufferPointer { String(decoding: $0, as: UTF8.self) }
+      guard !text.contains("&"), !text.contains("<") else { return nil }
+      let heading = "# " + text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard looksLikeVersionBoundary(heading) else { continue }
+      if start != nil {
+        if !heading.localizedCaseInsensitiveContains(version) {
+          return section(through: close.range.upperBound)
+        }
+      } else if lineContainsVersionCandidate(heading, candidates: candidates),
+        !looksLikeDenseVersionNavigation(heading)
+      {
+        start = token.range.lowerBound
+      }
+    }
+    return containers.isEmpty ? section(through: bytes.count) : nil
+  }
+
   private static func versionedReleaseArticleHTML(
-    fromHTML html: String, version: String?, preferredSuffix: String? = nil
+    fromHTML html: String, version: String?, prefersDesktop: Bool
   ) -> String? {
     let candidates = Self.versionCandidates(from: version)
     guard !candidates.isEmpty else { return nil }
-
-    var searchStart = html.startIndex
-    var fallbackArticleHTML: String?
-    while let article = Self.nextHTMLElement(in: html, tagName: "article", searchStart: searchStart)
-    {
-      let articleHTML = String(html[article.range])
-      let articleText = Self.plainText(fromHTML: articleHTML) ?? articleHTML
-      let openingTag = String(articleHTML.prefix(200)).lowercased()
-      if openingTag.range(
-        of: #"class=["'][^"']*\b(visionos|ios|windows|android)\b"#, options: .regularExpression)
-        != nil
-      {
-        searchStart = article.range.upperBound
-        continue
-      }
+    let prefix = numericPrefix(of: candidates)
+    var fallback: String?
+    let article = firstElement(in: html, tag: .article) { element in
+      var body = html[element.contentRange]
+      if let prefix, !body.withUTF8({ mayContainVersion($0, prefix: prefix) }) { return false }
+      // Most articles belong to other versions. Only normalize the heading
+      // until a match needs the full body.
       let heading =
-        articleHTML.range(of: #"(?is)<h[1-6]\b[^>]*>.*?</h[1-6]>"#, options: .regularExpression)
-        .flatMap { Self.plainText(fromHTML: String(articleHTML[$0])) }
-        ?? String(articleText.prefix(200))
-      if Self.lineContainsVersionCandidate(heading, candidates: candidates) {
-        if let preferredSuffix {
-          if candidates.contains(where: { candidate in
-            articleText.range(
-              of: "\(candidate) \(preferredSuffix)",
-              options: [.caseInsensitive, .diacriticInsensitive]) != nil
-          }) {
-            return articleHTML
-          }
-          if fallbackArticleHTML == nil {
-            fallbackArticleHTML = articleHTML
-          }
-          searchStart = article.range.upperBound
-          continue
-        }
-
-        return articleHTML
+        firstHeading(in: body)
+        ?? String((Self.plainText(fromHTML: String(body)) ?? String(body)).prefix(200))
+      guard Self.lineContainsVersionCandidate(heading, candidates: candidates) else { return false }
+      if prefersDesktop && heading.localizedCaseInsensitiveContains("Mobile") { return false }
+      let article = String(html[element.range])
+      guard Self.isUsefulReleaseNotesText(article, relevantVersion: version) else { return false }
+      if prefersDesktop && !heading.localizedCaseInsensitiveContains("Desktop") {
+        if fallback == nil { fallback = article }
+        return false
       }
-
-      searchStart = article.range.upperBound
+      return true
     }
-
-    return preferredSuffix == nil ? fallbackArticleHTML : nil
-  }
-
-  private static func firstHTMLBlock(in html: String, tagName: String, marker: String) -> String? {
-    guard let markerRange = html.range(of: marker, options: .regularExpression),
-      let openingRange = html[..<markerRange.lowerBound].range(
-        of: "<\(tagName)", options: [.backwards, .caseInsensitive])
-    else {
-      return nil
-    }
-
-    return Self.nextHTMLElement(in: html, tagName: tagName, searchStart: openingRange.lowerBound)
-      .map { element in
-        String(html[element.range])
-      }
-  }
-
-  static func nextHTMLElement(in html: String, tagName: String, searchStart: String.Index) -> (
-    range: Range<String.Index>, contentRange: Range<String.Index>
-  )? {
-    let escapedTagName = NSRegularExpression.escapedPattern(for: tagName)
-    guard
-      let regex = try? NSRegularExpression(
-        pattern: "(?is)</?\(escapedTagName)\\b[^>]*>"
-      )
-    else {
-      return nil
-    }
-    let searchRange = NSRange(searchStart..<html.endIndex, in: html)
-    var openingRange: Range<String.Index>?
-    var element: (range: Range<String.Index>, contentRange: Range<String.Index>)?
-    var depth = 0
-    // Stop at this element's closing tag. Collecting every later match makes
-    // walking a changelog repeatedly scan and allocate its remaining tail.
-    regex.enumerateMatches(in: html, range: searchRange) { match, _, stop in
-      guard let match, let tokenRange = Range(match.range, in: html) else { return }
-      let token = html[tokenRange]
-      let isClosing = token.hasPrefix("</")
-      let isSelfClosing = token.dropLast().last == "/"
-      if openingRange == nil {
-        guard !isClosing else {
-          stop.pointee = true
-          return
-        }
-        openingRange = tokenRange
-      }
-      if isClosing {
-        depth -= 1
-        if depth == 0, let openingRange {
-          element = (
-            range: openingRange.lowerBound..<tokenRange.upperBound,
-            contentRange: openingRange.upperBound..<tokenRange.lowerBound
-          )
-          stop.pointee = true
-        }
-      } else if !isSelfClosing {
-        depth += 1
-      }
-    }
-
-    return element
+    return article.map { String(html[$0.range]) } ?? fallback
   }
 
   static func reactServerText(for reference: String, in html: String) -> String? {
@@ -275,63 +317,57 @@ extension ReleaseNotesMarkup {
     return decodedText.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  private static func firstHrefURL(in html: String, baseURL: URL?) -> URL? {
-    let range = NSRange(html.startIndex..<html.endIndex, in: html)
-    for match in Regexes.anchorHref.matches(in: html, range: range) {
-      guard let hrefRange = Range(match.range(at: 1), in: html) else { continue }
-      let href = Self.decodingHTMLEntities(in: String(html[hrefRange]))
-      if let url = URL(string: href, relativeTo: baseURL)?.absoluteURL, isReleaseNotesLink(url) {
-        return url
-      }
-    }
-    return nil
-  }
+  private static let namedEntities = [
+    "&nbsp;": " ",
+    "&amp;": "&",
+    "&lt;": "<",
+    "&gt;": ">",
+    "&quot;": "\"",
+    "&#39;": "'",
+    "&apos;": "'",
+    "&rsquo;": "’", "&lsquo;": "‘", "&ldquo;": "“", "&rdquo;": "”",
+    "&mdash;": "—", "&ndash;": "–", "&middot;": "·", "&copy;": "©",
+    "&hellip;": "…", "&bull;": "•", "&reg;": "®",
+  ]
 
   static func decodingHTMLEntities(in string: String) -> String {
-    let replacements = [
-      "&nbsp;": " ",
-      "&amp;": "&",
-      "&lt;": "<",
-      "&gt;": ">",
-      "&quot;": "\"",
-      "&#39;": "'",
-      "&apos;": "'",
-      "&rsquo;": "’", "&lsquo;": "‘", "&ldquo;": "“", "&rdquo;": "”",
-      "&mdash;": "—", "&ndash;": "–", "&middot;": "·", "&copy;": "©",
-      "&hellip;": "…", "&bull;": "•", "&reg;": "®",
-    ]
-
-    guard string.contains("&") else { return string }
-    let input = string as NSString
-    var result = ""
-    result.reserveCapacity(string.utf8.count)
-    var cursor = 0
-    Regexes.htmlEntity.enumerateMatches(
-      in: string, range: NSRange(location: 0, length: input.length)
-    ) { match, _, _ in
-      guard let match else { return }
-      let entity = input.substring(with: match.range)
-      let replacement: String?
-      if let named = replacements[entity] {
-        replacement = named
-      } else if entity.hasPrefix("&#") {
-        let number = entity.dropFirst(2).dropLast()
-        let hexadecimal = number.first == "x" || number.first == "X"
-        let value = UInt32(hexadecimal ? number.dropFirst() : number, radix: hexadecimal ? 16 : 10)
-        replacement = value.flatMap(UnicodeScalar.init).map(String.init)
-      } else {
-        replacement = nil
+    let bytes = string.utf8
+    guard let first = bytes.firstIndex(of: UInt8(ascii: "&")) else { return string }
+    var result = [UInt8]()
+    var cursor = bytes.startIndex
+    var start: String.Index?
+    // Scan the original bytes once. A second ampersand starts a new candidate,
+    // so malformed input stays linear and replacements are never decoded twice.
+    for index in bytes[first...].indices {
+      if bytes[index] == UInt8(ascii: "&") {
+        start = index
+      } else if bytes[index] == UInt8(ascii: ";"), let begin = start {
+        start = nil
+        let end = bytes.index(after: index)
+        guard let value = decodedEntity(bytes[begin..<end]) else { continue }
+        if cursor == bytes.startIndex { result.reserveCapacity(bytes.count) }
+        result.append(contentsOf: bytes[cursor..<begin])
+        result.append(contentsOf: value.utf8)
+        cursor = end
       }
-      guard let replacement else { return }
-      // Read only original UTF-16 ranges. Decoded output must never be decoded
-      // again, and mutating suffixes per entity makes dense inputs quadratic.
-      result += input.substring(
-        with: NSRange(location: cursor, length: match.range.location - cursor))
-      result += replacement
-      cursor = NSMaxRange(match.range)
     }
-    guard cursor > 0 else { return string }
-    result += input.substring(from: cursor)
-    return result
+    guard cursor != bytes.startIndex else { return string }
+    result.append(contentsOf: bytes[cursor...])
+    return String(decoding: result, as: UTF8.self)
+  }
+
+  private static func decodedEntity(_ entity: Substring.UTF8View) -> String? {
+    guard entity.dropFirst().first == UInt8(ascii: "#") else {
+      guard entity.count <= 8 else { return nil }
+      return namedEntities[String(decoding: entity, as: UTF8.self)]
+    }
+    let number = entity.dropFirst(2).dropLast()
+    let hexadecimal = number.first == UInt8(ascii: "x") || number.first == UInt8(ascii: "X")
+    let digits = hexadecimal ? number.dropFirst() : number
+    guard digits.first != UInt8(ascii: "+"), digits.first != UInt8(ascii: "-"),
+      let value = UInt32(String(decoding: digits, as: UTF8.self), radix: hexadecimal ? 16 : 10),
+      let scalar = UnicodeScalar(value)
+    else { return nil }
+    return String(scalar)
   }
 }

@@ -13,6 +13,46 @@ import XCTest
 @testable import Latest
 
 final class BundleCollectorTest: XCTestCase {
+  func testRepeatedScansSkipOnlyUnchangedIntactInventoryFiles() throws {
+    let root = try makeTemporaryDirectory()
+    let cache = AppInventoryCache(
+      url: try makeTemporaryDirectory().appending(component: "apps.plist"))
+    let store = LibraryDirectoryStore(urls: [root])
+    let version = Mutex("1")
+    let library = AppLibrary(
+      directoryStoreFactory: { _ in store }, cache: cache,
+      bundleCollector: { url in
+        [
+          App.Bundle(
+            version: Version(versionNumber: version.withLock { $0 }, buildNumber: nil),
+            name: "Test", bundleIdentifier: "com.test",
+            fileURL: url.appending(component: "Test.app"),
+            source: .none, modificationDate: .distantPast)
+        ]
+      }, handler: { _ in })
+    func scan() throws -> FileSystemItemSignature {
+      let finished = expectation(description: "Live check notified")
+      library.reload { apps in
+        XCTAssertEqual(apps.first?.version.versionNumber, version.withLock { $0 })
+        finished.fulfill()
+      }
+      wait(for: [finished], timeout: 2)
+      // Synchronize with the write that follows publication on the state queue.
+      XCTAssertEqual(library.bundles.count, 1)
+      XCTAssertEqual(
+        cache.load(for: [root])[root]?.first?.version.versionNumber, version.withLock { $0 })
+      return try XCTUnwrap(FileSystemItemSignature(url: cache.url))
+    }
+    let first = try scan()
+    XCTAssertEqual(try scan(), first)
+    version.withLock { $0 = "2" }
+    XCTAssertNotEqual(try scan(), first)
+    try Data("damaged".utf8).write(to: cache.url)
+    _ = try scan()
+    try FileManager.default.removeItem(at: cache.url)
+    _ = try scan()
+  }
+
   func testCachedAndNewlyScannedAppsArePublishedWhileAnotherFolderIsBlocked() throws {
     let slow = try makeTemporaryDirectory()
     let fast = slow.appending(component: "Fast", directoryHint: .isDirectory)
@@ -98,11 +138,12 @@ final class BundleCollectorTest: XCTestCase {
     let url = directory.appendingPathComponent("Renamed.APP", isDirectory: true)
     try FileManager.default.moveItem(at: namedURL, to: url)
     let otherCopy = try makeAppBundle(named: "Second copy", in: directory, info: info)
-    let otherReceipt = AppStoreReceipt.standardReceiptURL(forAppAt: otherCopy)
+    let otherReceipt = otherCopy.appending(
+      path: "Contents/_MASReceipt/receipt", directoryHint: .notDirectory)
     try FileManager.default.createDirectory(
       at: otherReceipt.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data([1]).write(to: otherReceipt)
-    let receipt = AppStoreReceipt.standardReceiptURL(forAppAt: url)
+    let receipt = url.appending(path: "Contents/_MASReceipt/receipt", directoryHint: .notDirectory)
     try FileManager.default.createDirectory(
       at: receipt.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data([1]).write(to: receipt)
@@ -157,7 +198,8 @@ final class BundleCollectorTest: XCTestCase {
     XCTAssertTrue(
       partial.first { $0.identifier == original.identifier }?.matchesMetadata(of: original) == true)
 
-    let redirectedReceipt = AppStoreReceipt.standardReceiptURL(forAppAt: redirected)
+    let redirectedReceipt = redirected.appending(
+      path: "Contents/_MASReceipt/receipt", directoryHint: .notDirectory)
     try FileManager.default.createDirectory(
       at: redirectedReceipt.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data([2]).write(to: redirectedReceipt)
@@ -253,6 +295,62 @@ final class BundleCollectorTest: XCTestCase {
         BundleCollector.collectBundle(at: appURL)?.version.versionNumber, testCase.1,
         "Installed metadata case \(index)")
     }
+    for version in ["0.20.0", "0.20.1"] {
+      try Data("delta_version\(version)zed_username".utf8).write(to: executable, options: .atomic)
+      try setModificationDate(Date(timeIntervalSince1970: 7), for: executable)
+      XCTAssertEqual(BundleCollector.collectBundle(at: appURL)?.version.versionNumber, version)
+    }
+  }
+
+  func testDeltaReadsSplitVersionMarkersAndRejectsAmbiguousDiagnosticsAcrossChunks() throws {
+    let directory = try makeTemporaryDirectory()
+    let appURL = try makeAppBundle(
+      named: "Delta", in: directory,
+      info: [
+        "CFBundleName": "Delta", "CFBundleIdentifier": "com.zed-industries.delta",
+        "CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "1",
+      ])
+    let executable = appURL.appending(path: "Contents/MacOS/delta-app")
+    try FileManager.default.createDirectory(
+      at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let chunk = 512 * 1_024
+    let commit = String(repeating: "7ae4", count: 10)
+    let first = "0.21.2" + commit + "could not build HTTP client"
+    let second = "0.21.3" + commit + "could not build HTTP client"
+    let explicit = "delta_version0.21.4zed_username"
+    func version(_ data: Data) throws -> String? {
+      try data.write(to: executable, options: .atomic)
+      return BundleCollector.collectBundle(at: appURL)?.version.versionNumber
+    }
+    for split in [1, 5, 18, 27] {
+      let padding = Data(repeating: 0, count: chunk - split)
+      XCTAssertEqual(try version(padding + Data(first.utf8)), "0.21.2")
+      XCTAssertEqual(try version(padding + Data(explicit.utf8)), "0.21.4")
+    }
+    let gap = Data(repeating: 0, count: chunk)
+    let conflicting = Data(first.utf8) + gap + Data(second.utf8)
+    XCTAssertEqual(try version(conflicting), "0.1.0")
+    XCTAssertEqual(try version(conflicting + gap + Data(explicit.utf8)), "0.21.4")
+    XCTAssertEqual(try version(Data((first + "\0").utf8) + gap + Data(first.utf8)), "0.21.2")
+  }
+
+  func testWrappedReceiptChangesInvalidateAnOtherwiseUnchangedBundle() throws {
+    let app = try makeAppBundle(
+      named: "Wrapped", in: makeTemporaryDirectory(),
+      info: [
+        "CFBundleIdentifier": "com.example.wrapped", "CFBundleShortVersionString": "1",
+        "CFBundleName": "Wrapped",
+      ])
+    let receipt = app.appendingPathComponent("Contents/Wrapper/Inner.app/_MASReceipt/receipt")
+    try FileManager.default.createDirectory(
+      at: receipt.deletingLastPathComponent(), withIntermediateDirectories: true)
+    XCTAssertEqual(BundleCollector.collectBundle(at: app)?.source, App.Source.none)
+    try Data([1]).write(to: receipt)
+    let store = try XCTUnwrap(BundleCollector.collectBundle(at: app))
+    XCTAssertEqual(store.source, .appStore)
+    XCTAssertTrue(BundleCollector.collectBundle(at: app) === store)
+    try FileManager.default.removeItem(at: receipt)
+    XCTAssertEqual(BundleCollector.collectBundle(at: app)?.source, App.Source.none)
   }
 
   func testObsidianUsesValidatedNewerPayloadAndDoesNotReuseInstallerBuildNumber() throws {
@@ -283,6 +381,11 @@ final class BundleCollectorTest: XCTestCase {
       try archive.write(to: updates.appendingPathComponent(filename))
     }
     try writeArchive(filename: "obsidian-1.14.4.asar", version: "1.14.4")
+    let link = updates.appending(component: "external.asar")
+    try FileManager.default.createSymbolicLink(
+      at: link,
+      withDestinationURL: updates.appending(component: "obsidian-1.14.4.asar"))
+    XCTAssertNil(InstalledAppVersion.asarVersion(at: link))
     // A higher filename alone is not evidence of an installed application version.
     try writeArchive(filename: "obsidian-9.0.0.asar", version: "1.14.4")
     try Data("truncated download".utf8).write(
@@ -299,6 +402,43 @@ final class BundleCollectorTest: XCTestCase {
     XCTAssertEqual(
       InstalledAppVersion.resolve(for: app, applicationSupport: directory).version.versionNumber,
       "1.13.7")
+  }
+
+  func testObsidianArchiveRequiresBoundedPackageAndMainRecordsOnARegularFile() throws {
+    let directory = try makeTemporaryDirectory()
+    let pipe = directory.appending(component: "pipe.asar")
+    XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+    XCTAssertNil(InstalledAppVersion.asarVersion(at: pipe))
+    XCTAssertNil(InstalledAppVersion.asarVersion(at: directory))
+    let archive = directory.appending(component: "test.asar")
+    let package = Data(#"{"name":"obsidian-dev","version":"1.7.0"}"#.utf8)
+    func version(mainSize: Int = 3, offset: String = "3", truncate: Bool = false) throws -> String?
+    {
+      let header = try JSONSerialization.data(withJSONObject: [
+        "files": [
+          "main.js": ["size": mainSize, "offset": "0"],
+          "package.json": ["size": package.count, "offset": offset],
+        ]
+      ])
+      var data = Data()
+      for value in [4, header.count + 8, header.count + 4, header.count] {
+        var number = UInt32(value).littleEndian
+        data.append(Data(bytes: &number, count: 4))
+      }
+      data.append(header)
+      data.append(contentsOf: "app".utf8)
+      data.append(package)
+      if truncate { data.removeLast() }
+      try data.write(to: archive)
+      return InstalledAppVersion.asarVersion(at: archive)
+    }
+    XCTAssertEqual(try version(), "1.7.0")
+    XCTAssertNil(try version(truncate: true))
+    for offset in ["-1", "4", String(Int.max), String(UInt64.max)] {
+      XCTAssertNil(try version(offset: offset))
+    }
+    XCTAssertNil(try version(mainSize: -1))
+    XCTAssertNil(try version(mainSize: Int.max))
   }
 
   func testRenamedCodexBundleUsesCatalogedSparkleSource() throws {
@@ -418,6 +558,24 @@ final class BundleCollectorTest: XCTestCase {
     XCTAssertEqual(updatedBundle.version.buildNumber, "125")
   }
 
+  func testCollectingBundleReadsLinkedMetadataAndSkipsNonRegularFiles() throws {
+    let directory = try makeTemporaryDirectory()
+    let app = try makeAppBundle(
+      named: "Linked", in: directory,
+      info: [
+        "CFBundleIdentifier": "com.example.linked", "CFBundleName": "Linked",
+        "CFBundleShortVersionString": "2",
+      ])
+    let metadata = app.appending(path: "Contents/Info.plist", directoryHint: .notDirectory)
+    let target = directory.appending(component: "linked.plist", directoryHint: .notDirectory)
+    try FileManager.default.moveItem(at: metadata, to: target)
+    try FileManager.default.createSymbolicLink(at: metadata, withDestinationURL: target)
+    XCTAssertEqual(BundleCollector.collectBundle(at: app)?.name, "Linked")
+    try FileManager.default.removeItem(at: target)
+    XCTAssertEqual(mkfifo(target.path, 0o600), 0)
+    XCTAssertNil(BundleCollector.collectBundle(at: app))
+  }
+
   func testCollectingUnchangedBundleReusesCachedMetadata() throws {
     let directory = try makeTemporaryDirectory()
     let appURL = try makeAppBundle(
@@ -436,6 +594,23 @@ final class BundleCollectorTest: XCTestCase {
     let secondBundle = try XCTUnwrap(BundleCollector.collectBundle(at: appURL))
 
     XCTAssertTrue(firstBundle === secondBundle)
+  }
+
+  func testReplacedPlistWithUnchangedLengthAndDateInvalidatesMetadata() throws {
+    var info = [
+      "CFBundleName": "Replaced", "CFBundleIdentifier": "com.test.replaced",
+      "CFBundleShortVersionString": "1.0",
+    ]
+    let url = try makeAppBundle(named: "Replaced", in: makeTemporaryDirectory(), info: info)
+    let plist = url.appending(path: "Contents/Info.plist")
+    let fixedDate = Date(timeIntervalSince1970: 1_600_000_000)
+    try setModificationDate(fixedDate, for: plist)
+    XCTAssertEqual(BundleCollector.collectBundle(at: url)?.version.versionNumber, "1.0")
+    info["CFBundleShortVersionString"] = "2.0"
+    let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+    try data.write(to: plist, options: .atomic)
+    try setModificationDate(fixedDate, for: plist)
+    XCTAssertEqual(BundleCollector.collectBundle(at: url)?.version.versionNumber, "2.0")
   }
 
   func testCollectingBundleWithUpdatedModificationDateRefreshesCachedMetadata() throws {
@@ -499,6 +674,84 @@ final class BundleCollectorTest: XCTestCase {
     XCTAssertEqual(Set(bundles.map(\.name)), ["Visible App"])
   }
 
+  func testWalkAndDirectLookupsShareMetadataAndRecheckSymlinks() throws {
+    let root = try makeTemporaryDirectory()
+    let other = try makeTemporaryDirectory()
+    let info = [
+      "CFBundleIdentifier": "com.example.alias", "CFBundleShortVersionString": "1",
+      "CFBundleName": "Shared",
+    ]
+    let local = try makeAppBundle(named: "Café 你好 #% 🚀", in: root, info: info)
+    let target = try makeAppBundle(named: "Target", in: other, info: info)
+    let link = root.appending(path: "Alias.app", directoryHint: .notDirectory)
+    let manager = FileManager.default
+    try manager.createSymbolicLink(at: link, withDestinationURL: target)
+    try manager.createSymbolicLink(
+      at: root.appending(component: "DirectoryLink"), withDestinationURL: other)
+    let first = BundleCollector.collectBundles(at: root)
+    XCTAssertEqual(Set(first.map(\.fileURL.path)), [local.path, link.path])
+    for bundle in first {
+      XCTAssertTrue(BundleCollector.collectBundle(at: bundle.fileURL) === bundle)
+    }
+
+    try manager.removeItem(at: link)
+    let systemApp = URL(
+      fileURLWithPath: "/System/Library/CoreServices/Finder.app", isDirectory: true)
+    try manager.createSymbolicLink(at: link, withDestinationURL: systemApp)
+    XCTAssertNil(BundleCollector.collectBundle(at: link))
+    XCTAssertEqual(BundleCollector.collectBundles(at: root).map(\.fileURL.path), [local.path])
+    let receipt = local.appending(
+      path: "Contents/_MASReceipt/receipt", directoryHint: .notDirectory)
+    try manager.createDirectory(
+      at: receipt.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data([1]).write(to: receipt)
+    XCTAssertEqual(BundleCollector.collectBundles(at: root).first?.source, .appStore)
+    try manager.removeItem(at: receipt)
+    XCTAssertEqual(BundleCollector.collectBundles(at: root).first?.source, App.Source.none)
+  }
+
+  func testLargeDirectoryKeepsDiscoveryOrderMetadataAndExclusionsAcrossScans() throws {
+    let root = try makeTemporaryDirectory()
+    let info = [
+      "CFBundleName": "Fixture", "CFBundleIdentifier": "test.large",
+      "CFBundleShortVersionString": "1",
+    ]
+    var apps = [URL]()
+    for index in 0..<193 {
+      apps.append(try makeAppBundle(named: "Fixture \(index) – 中文", in: root, info: info))
+    }
+    let manager = FileManager.default
+    let listed = try XCTUnwrap(
+      manager.enumerator(
+        at: root, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]))
+    var ordered = [URL]()
+    for case let url as URL in listed where url.pathExtension == "app" {
+      ordered.append(url.standardizedFileURL)
+      listed.skipDescendants()
+    }
+    XCTAssertEqual(ordered.count, apps.count)
+    let first = BundleCollector.collectBundles(at: root)
+    XCTAssertEqual(first.map(\.fileURL), ordered)
+
+    let changed = apps[97]
+    var revised = info
+    revised["CFBundleShortVersionString"] = "2"
+    try writeInfoPlist(forAppAt: changed, info: revised)
+    try manager.removeItem(at: apps[7])
+    _ = try makeAppBundle(named: "Internal", in: apps[9], info: info)
+    _ = try makeAppBundle(named: "Hidden", in: root.appending(component: ".private"), info: info)
+    _ = try makeAppBundle(
+      named: "Extension", in: root.appending(component: "Foo.appex"), info: info)
+    try manager.createSymbolicLink(
+      at: root.appending(component: "Excluded.app"),
+      withDestinationURL: URL(filePath: "/System/Library/CoreServices/Finder.app"))
+    let second = BundleCollector.collectBundles(at: root)
+    XCTAssertEqual(Set(second.map(\.fileURL)), Set(ordered).subtracting([apps[7]]))
+    XCTAssertEqual(second.count, apps.count - 1)
+    XCTAssertEqual(second.first { $0.fileURL == changed }?.version.versionNumber, "2")
+    XCTAssertTrue(second.allSatisfy { BundleCollector.collectBundle(at: $0.fileURL) === $0 })
+  }
+
   func testSystemApplicationsAreExcludedFromDiscovery() {
     XCTAssertFalse(
       BundleCollector.shouldIncludeApplication(
@@ -520,7 +773,7 @@ private final class LibraryDirectoryStore: AppDirectoryStoring, Sendable {
   private let urls: Mutex<[URL]>
   init(urls: [URL]) { self.urls = Mutex(urls) }
   var URLs: [URL] { urls.withLock { $0 } }
-  func add(_ url: URL) { urls.withLock { $0.append(url) } }
+  func add(_ additions: [URL]) { urls.withLock { $0.append(contentsOf: additions) } }
   func remove(_ url: URL) { urls.withLock { $0.removeAll { $0 == url } } }
   func canRemove(_ url: URL) -> Bool { true }
 }

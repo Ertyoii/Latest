@@ -7,27 +7,41 @@ struct AppListUpdate: Sendable {
   let checkingGeneration: Int?
 }
 
+/// The Dock and Update All command must describe the same inventory.
+struct AvailableUpdateCounts: Equatable, Sendable {
+  private(set) var total = 0
+  private(set) var builtIn = 0
+
+  init(_ apps: some Sequence<App>) {
+    for app in apps where app.updateAvailable && !app.isIgnored {
+      total += 1
+      if app.usesBuiltInUpdater { builtIn += 1 }
+    }
+  }
+}
+
 protocol AppProviding {
+  var updateCounts: AvailableUpdateCounts { get }
   var updatableApps: [App] { get }
-  func countOfAvailableUpdates(where condition: (App) -> Bool) -> Int
   @MainActor func updates() -> AsyncStream<AppListUpdate>
   func setIgnoredState(_ ignored: Bool, for app: App)
 }
 
 /// All collection/index/preference mutations share one mutex. Snapshots leave the
-/// lock before caller predicates or main-actor observers run.
+/// lock before counting updates or running main-actor observers.
 final class AppDataStore: AppProviding, Sendable {
   // Foundation documents UserDefaults as thread-safe but does not declare it
-  // Sendable. Only this adapter crosses that boundary; accesses use state's mutex.
+  // Sendable. Only this adapter crosses that boundary.
   private struct Preferences: @unchecked Sendable {
     let value: UserDefaults
   }
   private struct State: Sendable {
     var appsByIdentifier = [App.Bundle.Identifier: App]()
     var pendingCheckGeneration: Int?
-    var scheduledUpdate: Task<Void, Never>?
+    var scheduledUpdate: (task: Task<Void, Never>, incremental: Bool)?
+    var nextIncrementalUpdate: ContinuousClock.Instant?
     var ignoredAppIdentifiers: Set<String>
-    let preferences: Preferences
+    var savingIgnoredIdentifiers = false
 
     func listUpdate() -> AppListUpdate {
       AppListUpdate(
@@ -36,8 +50,9 @@ final class AppDataStore: AppProviding, Sendable {
 
     mutating func takeUpdate() -> AppListUpdate {
       // An immediate publication includes all results awaiting the next throttle tick.
-      scheduledUpdate?.cancel()
+      scheduledUpdate?.task.cancel()
       scheduledUpdate = nil
+      nextIncrementalUpdate = nil
       return listUpdate()
     }
 
@@ -58,14 +73,15 @@ final class AppDataStore: AppProviding, Sendable {
   }
 
   private let state: Mutex<State>
+  private let preferences: Preferences
   private static let ignoredAppsKey = "IgnoredAppsKey"
   @MainActor private let updateStreams = MainActorAsyncStreamRegistry<AppListUpdate>()
 
   init(userDefaults: UserDefaults = .standard) {
+    preferences = Preferences(value: userDefaults)
     state = Mutex(
       State(
-        ignoredAppIdentifiers: Set(userDefaults.stringArray(forKey: Self.ignoredAppsKey) ?? []),
-        preferences: Preferences(value: userDefaults)
+        ignoredAppIdentifiers: Set(userDefaults.stringArray(forKey: Self.ignoredAppsKey) ?? [])
       ))
   }
 
@@ -74,13 +90,15 @@ final class AppDataStore: AppProviding, Sendable {
     state.withLock { $0.appsByIdentifier[identifier] }
   }
 
-  var updatableApps: [App] {
-    apps.filter { $0.updateAvailable && $0.usesBuiltInUpdater && !$0.isIgnored }
+  // Dictionary.Values keeps a copy-on-write snapshot. Avoid allocating the
+  // entire app array to answer a menu query or count a Dock badge.
+  private var values: Dictionary<App.Bundle.Identifier, App>.Values {
+    state.withLock { $0.appsByIdentifier.values }
   }
-  func countOfAvailableUpdates(where condition: (App) -> Bool) -> Int {
-    apps.reduce(into: 0) { count, app in
-      if app.updateAvailable && !app.isIgnored && condition(app) { count += 1 }
-    }
+
+  var updateCounts: AvailableUpdateCounts { AvailableUpdateCounts(values) }
+  var updatableApps: [App] {
+    values.filter { $0.updateAvailable && $0.usesBuiltInUpdater && !$0.isIgnored }
   }
 
   /// Discovery identity alone is insufficient: an existing path may have new metadata.
@@ -96,8 +114,10 @@ final class AppDataStore: AppProviding, Sendable {
     }
   }
 
-  func set(appBundles: Set<App.Bundle>) {
+  /// A discovery pass replaces its rows and scan phase in the same transaction.
+  func set(appBundles: Set<App.Bundle>, checkingGeneration: Int? = nil) {
     state.withLock { state in
+      if let checkingGeneration { state.pendingCheckGeneration = checkingGeneration }
       var appsByIdentifier = [App.Bundle.Identifier: App]()
       appsByIdentifier.reserveCapacity(appBundles.count)
       for bundle in appBundles {
@@ -113,16 +133,14 @@ final class AppDataStore: AppProviding, Sendable {
     state.withLock { state in
       let app = state.app(for: bundle)
       state.appsByIdentifier[app.identifier] = app
-      scheduleUpdate(&state)
+      scheduleUpdate(&state, immediately: true)
       return app
     }
   }
 
   func set(_ update: Result<App.Update, Error>?, for bundle: App.Bundle) -> App {
     state.withLock { state in
-      let ignored =
-        state.appsByIdentifier[bundle.identifier]?.isIgnored
-        ?? state.ignoredAppIdentifiers.contains(bundle.bundleIdentifier)
+      let ignored = state.ignoredAppIdentifiers.contains(bundle.bundleIdentifier)
       let app = App(bundle: bundle, update: update, isIgnored: ignored)
       state.appsByIdentifier[app.identifier] = app
       scheduleUpdate(&state)
@@ -148,26 +166,42 @@ final class AppDataStore: AppProviding, Sendable {
       }
       let app = App(bundle: bundle, update: update, isIgnored: current.isIgnored)
       state.appsByIdentifier[app.identifier] = app
-      scheduleUpdate(&state)
+      scheduleUpdate(&state, immediately: afterInstall)
       return app
     }
   }
 
   func setIgnoredState(_ ignored: Bool, for app: App) {
-    state.withLock { state in
+    var pending = state.withLock { state -> Set<String>? in
+      guard state.ignoredAppIdentifiers.contains(app.bundleIdentifier) != ignored else {
+        return nil
+      }
       if ignored {
         state.ignoredAppIdentifiers.insert(app.bundleIdentifier)
       } else {
         state.ignoredAppIdentifiers.remove(app.bundleIdentifier)
       }
-      state.preferences.value.set(Array(state.ignoredAppIdentifiers), forKey: Self.ignoredAppsKey)
       // Preferences belong to an app identifier, including every installed copy.
       // A settled UI row can outlive discovery; never reinsert its removed path.
       for (identifier, current) in state.appsByIdentifier
       where current.bundleIdentifier == app.bundleIdentifier {
         state.appsByIdentifier[identifier] = current.with(ignoredState: ignored)
       }
-      scheduleUpdate(&state)
+      scheduleUpdate(&state, immediately: true)
+      guard !state.savingIgnoredIdentifiers else { return nil }
+      state.savingIgnoredIdentifiers = true
+      return state.ignoredAppIdentifiers
+    }
+
+    // UserDefaults synchronously notifies observers that can read or change
+    // this store. One writer drains any changes made while it was saving.
+    while let identifiers = pending {
+      preferences.value.set(Array(identifiers), forKey: Self.ignoredAppsKey)
+      pending = state.withLock { state in
+        guard state.ignoredAppIdentifiers == identifiers else { return state.ignoredAppIdentifiers }
+        state.savingIgnoredIdentifiers = false
+        return nil
+      }
     }
   }
 
@@ -175,7 +209,7 @@ final class AppDataStore: AppProviding, Sendable {
   func beginUpdateCheck(generation: Int) {
     state.withLock { state in
       state.pendingCheckGeneration = generation
-      scheduleUpdate(&state)
+      scheduleUpdate(&state, immediately: true)
     }
   }
 
@@ -197,13 +231,28 @@ final class AppDataStore: AppProviding, Sendable {
   }
 
   private func scheduleUpdate(_ state: inout State, immediately: Bool = false) {
-    // Throttle a steady stream of results without delaying discovery or scan completion.
-    guard immediately || state.scheduledUpdate == nil else { return }
-    state.scheduledUpdate?.cancel()
-    state.scheduledUpdate = Task { @MainActor [weak self] in
-      if !immediately { try? await Task.sleep(for: .milliseconds(150)) }
-      guard !Task.isCancelled else { return }
-      self?.publishCurrentApps()
+    // Publish the leading result on the next main-actor turn. Only subsequent
+    // results in a burst need to wait for the rest of the throttle interval.
+    if let scheduled = state.scheduledUpdate {
+      guard immediately && scheduled.incremental else { return }
+      scheduled.task.cancel()
     }
+    let deadline = immediately ? nil : state.nextIncrementalUpdate
+    let task = Task { @MainActor [weak self] in
+      if let deadline, deadline > .now {
+        do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+      }
+      guard let self else { return }
+      let update = self.state.withLock { state -> AppListUpdate? in
+        // Discovery can replace a throttled task as it waits for this lock.
+        // Never consume a newer task's scheduled publication.
+        guard !Task.isCancelled else { return nil }
+        state.scheduledUpdate = nil
+        state.nextIncrementalUpdate = immediately ? nil : .now + .milliseconds(150)
+        return state.listUpdate()
+      }
+      if let update { self.updateStreams.yield(update) }
+    }
+    state.scheduledUpdate = (task, !immediately)
   }
 }

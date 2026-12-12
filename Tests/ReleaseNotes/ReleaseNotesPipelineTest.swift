@@ -8,18 +8,162 @@
 //  Licensed under GPL-3.0; see LICENSE.md.
 
 import CryptoKit
+import Synchronization
 import XCTest
 
 @testable import Latest
 
 final class ReleaseNotesPipelineTest: XCTestCase {
+  func testDisabledCatalogRefreshKeepsSelectedReleaseAndRevision() async {
+    let original = ReleaseNotesSourceCatalog.revision
+    let notifications = Mutex(0)
+    let observer = NotificationCenter.default.addObserver(
+      forName: ReleaseNotesSourceCatalog.didRefreshNotification, object: nil, queue: nil
+    ) { _ in notifications.withLock { $0 += 1 } }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    let revision = await ReleaseNotesSourceCatalog.refresh(configuration: .disabled)
+    XCTAssertEqual(revision, original)
+    XCTAssertEqual(notifications.withLock { $0 }, 0)
+  }
+
+  func testOlderRefreshCannotReplaceTheActiveOrPersistedCatalog() async throws {
+    let bundled = try Data(
+      contentsOf: XCTUnwrap(
+        Bundle.main.url(forResource: "ReleaseNotesSources", withExtension: "json")))
+    let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    let cacheURL = directory.appending(component: "catalog.plist")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let waiting = expectation(description: "Older request is in flight")
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+
+    func client(for fixture: SignedCatalogFixture, tag: String, pause: Bool)
+      -> SignedReleaseNotesCatalogClient
+    {
+      let loader = CatalogRequestProbe(
+        response: Self.httpResponse(
+          url: fixture.url, statusCode: 200, data: fixture.envelope, headerFields: ["ETag": tag])
+      ) {
+        if pause {
+          waiting.fulfill()
+          for await _ in gate.stream { break }
+        }
+      }
+      return SignedReleaseNotesCatalogClient(
+        configuration: .init(
+          isEnabled: true, remoteURL: fixture.url, publicKey: fixture.publicKey,
+          maximumEnvelopeSize: 1_024 * 1_024),
+        bundledCatalogData: bundled, loader: loader,
+        cache: ReleaseNotesCatalogDiskCache(url: cacheURL))
+    }
+    let first = client(for: try makeSignedCatalogFixture(schemaVersion: 1), tag: "old", pause: true)
+    // Leave the production index intact by signing the actual bundled document for the winning refresh.
+    let next = client(
+      for: try makeSignedCatalogFixture(
+        schemaVersion: 1, document: ReleaseNotesCatalogCodec.decodeBundled(bundled)), tag: "new",
+      pause: false)
+    let delayed = Task { await ReleaseNotesSourceCatalog.refresh(client: first) }
+    await fulfillment(of: [waiting], timeout: 2)
+    let active = await ReleaseNotesSourceCatalog.refresh(client: next)
+    gate.continuation.finish()
+    let result = await delayed.value
+    XCTAssertEqual(result, active)
+    XCTAssertEqual(ReleaseNotesSourceCatalog.revision, active)
+    XCTAssertEqual(ReleaseNotesCatalogDiskCache(url: cacheURL).load()?.eTag, "new")
+  }
+
+  func testReleaseFetcherRejectsRedirectBodiesPartialResponsesAndDownloads() async throws {
+    let original = URL(string: "https://example.invalid/notes")!
+    for (status, destination) in [
+      (206, original.absoluteString), (302, original.absoluteString),
+      (200, "https://example.invalid/latest.zip"), (200, "http://example.invalid/notes"),
+      (200, "https://someone@example.invalid/notes"),
+    ] {
+      let url = try XCTUnwrap(URL(string: destination))
+      let fetcher = ReleaseNotesFetcher(
+        loader: StubReleaseNotesLoader(
+          response: Self.httpResponse(
+            url: url, statusCode: status, data: Data("Fixed crashes".utf8))))
+      await XCTAssertThrowsErrorAsync(try await fetcher.fetchMarkup(from: original)) {
+        XCTAssertEqual($0 as? ReleaseNotesFetchError, .invalidResponse)
+      }
+    }
+  }
+
+  func testDamagedSignedCatalogIsReplacedWithoutSendingItsValidators() async throws {
+    let fixture = try makeSignedCatalogFixture(schemaVersion: 1)
+    let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = ReleaseNotesCatalogDiskCache(url: directory.appending(component: "metadata.plist"))
+    let bad = ReleaseNotesCatalogDiskCache.Record(
+      sourceKey: SHA256Hex.digest(of: fixture.url.absoluteString),
+      envelopeData: Data("bad signature".utf8), eTag: "bad", lastModified: "obsolete")
+    cache.store(bad)
+    XCTAssertNil(cache.load(maximumEnvelopeSize: 2))
+    let loader = CatalogRequestProbe(
+      response: Self.httpResponse(url: fixture.url, data: fixture.envelope))
+    let client = SignedReleaseNotesCatalogClient(
+      configuration: .init(
+        isEnabled: true, remoteURL: fixture.url, publicKey: fixture.publicKey,
+        maximumEnvelopeSize: 64 * 1_024),
+      bundledCatalogData: fixture.bundled, loader: loader, cache: cache)
+    let result = try await client.load()
+    XCTAssertEqual(result.origin, .remote)
+    XCTAssertEqual(cache.load()?.envelopeData, fixture.envelope)
+    let request = try XCTUnwrap(loader.request.withLock { $0 })
+    XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+    XCTAssertNil(request.value(forHTTPHeaderField: "If-None-Match"))
+    XCTAssertNil(request.value(forHTTPHeaderField: "If-Modified-Since"))
+    // A failed atomic write at a path occupied by a directory must preserve its contents.
+    ReleaseNotesCatalogDiskCache(url: directory).store(bad)
+    XCTAssertEqual(cache.load()?.envelopeData, fixture.envelope)
+  }
+
+  func testCacheHonorsLifetimeRecencyAndCostIncludingReplacement() {
+    let now = ContinuousClock.now
+    var cache = ExpiringCache<Int, String>(countLimit: 2, costLimit: 10)
+    cache.store("a", for: 1, lifetime: .seconds(60), cost: 6, at: now)
+    cache.store("b", for: 2, lifetime: .seconds(60), cost: 4, at: now + .seconds(1))
+    XCTAssertEqual(cache.value(for: 1, at: now + .seconds(2)), "a")
+    cache.store("c", for: 3, lifetime: .seconds(4), cost: 4, at: now + .seconds(3))
+    XCTAssertNil(cache.value(for: 2, at: now + .seconds(4)))
+    XCTAssertEqual(cache.value(for: 3, at: now + .seconds(6)), "c")
+    // A recently used expired value is evicted before a live older one.
+    cache.store("d", for: 4, lifetime: .seconds(60), cost: 4, at: now + .seconds(7))
+    XCTAssertEqual(cache.value(for: 1, at: now + .seconds(8)), "a")
+    XCTAssertNil(cache.value(for: 3, at: now + .seconds(8)))
+    cache.store("huge", for: 5, lifetime: .seconds(60), cost: 11, at: now + .seconds(8))
+    cache.store("small", for: 1, lifetime: .seconds(60), cost: 1, at: now + .seconds(8))
+    cache.store("larger", for: 4, lifetime: .seconds(60), cost: 9, at: now + .seconds(9))
+    XCTAssertEqual(cache.value(for: 1, at: now + .seconds(10)), "small")
+    XCTAssertEqual(cache.value(for: 4, at: now + .seconds(10)), "larger")
+    XCTAssertNil(cache.value(for: 1, at: now + .seconds(68)))
+    cache.removeAll()
+    XCTAssertNil(cache.value(for: 4, at: now + .seconds(68)))
+  }
+
+  func testOversizedResponseDoesNotEvictOtherGitHubNotes() async throws {
+    let cache = ReleaseNotesGitHubCache()
+    let url = URL(string: "https://example.invalid/release")!
+    let largeURL = URL(string: "https://example.invalid/large")!
+    _ = try await cache.data(for: url) { Data([1]) }
+    _ = try await cache.data(for: largeURL) { Data(count: 8 * 1_024 * 1_024 + 1) }
+    let small = try await cache.data(for: url) {
+      XCTFail("Oversized data must not flush useful hits")
+      return Data()
+    }
+    XCTAssertEqual(small, Data([1]))
+    let retried = try await cache.data(for: largeURL) { Data([2]) }
+    XCTAssertEqual(retried, Data([2]))
+  }
+
   func testStreamingLoaderPreservesBytesAndEnforcesLimitAcrossChunks() async throws {
     let configuration = URLSessionConfiguration.ephemeral
-    configuration.protocolClasses = [ReleaseNotesBytesProtocol.self]
+    configuration.protocolClasses = [MetadataBytesProtocol.self]
     let session = URLSession(configuration: configuration)
     defer { session.invalidateAndCancel() }
     let loader = URLSessionReleaseNotesHTTPDataLoader(session: session)
-    let body = ReleaseNotesBytesProtocol.body
+    let body = MetadataBytesProtocol.body
     for path in ["unknown", "understated"] {
       let request = URLRequest(url: URL(string: "https://example.invalid/\(path)")!)
       let response = try await loader.load(request, maximumResponseSize: body.count)
@@ -29,6 +173,44 @@ final class ReleaseNotesPipelineTest: XCTestCase {
       ) { error in
         XCTAssertEqual(error as? ReleaseNotesFetchError, .oversized)
       }
+    }
+    let empty = try await loader.load(
+      URLRequest(url: URL(string: "https://example.invalid/empty")!), maximumResponseSize: 0)
+    XCTAssertTrue(empty.data.isEmpty)
+    await XCTAssertThrowsErrorAsync(
+      try await loader.load(
+        URLRequest(url: URL(string: "https://example.invalid/declared")!), maximumResponseSize: 1)
+    ) { error in
+      XCTAssertEqual(error as? ReleaseNotesFetchError, .oversized)
+    }
+    await XCTAssertThrowsErrorAsync(
+      try await loader.load(
+        URLRequest(url: URL(string: "https://example.invalid/failed")!), maximumResponseSize: 1)
+    ) { error in
+      XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+    }
+  }
+
+  func testCancellingStreamingLoaderStopsPendingRequest() async {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [MetadataBytesProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+    let loader = URLSessionReleaseNotesHTTPDataLoader(session: session)
+    let started = expectation(description: "Request started")
+    let stopped = expectation(description: "Request cancelled")
+    MetadataBytesProtocol.pending.withLock { $0 = (started, stopped) }
+    defer { MetadataBytesProtocol.pending.withLock { $0 = nil } }
+    let task = Task {
+      try await loader.load(
+        URLRequest(url: URL(string: "https://example.invalid/stall")!, timeoutInterval: 5),
+        maximumResponseSize: 1024)
+    }
+    await fulfillment(of: [started], timeout: 2)
+    task.cancel()
+    await fulfillment(of: [stopped], timeout: 2)
+    await XCTAssertThrowsErrorAsync(try await task.value) { error in
+      XCTAssertTrue(error is CancellationError)
     }
   }
 
@@ -174,10 +356,11 @@ final class ReleaseNotesPipelineTest: XCTestCase {
       </body></html>
       """
     let text = try XCTUnwrap(
-      ZedReleaseNotesExtractor.zedReleaseText(
+      ReleaseNotesMarkup.relevantChangelogText(
         fromHTML: html,
         version: "1.11.3",
-        pageURL: URL(string: "https://zed.dev/releases/stable/1.11.3")!
+        pageURL: URL(string: "https://zed.dev/releases/stable/1.11.3")!,
+        allowFirstSectionFallback: false
       ))
 
     XCTAssertTrue(text.contains("complete collaboration improvements"))
@@ -198,11 +381,12 @@ final class ReleaseNotesPipelineTest: XCTestCase {
       </body></html>
       """
     let text = try XCTUnwrap(
-      ZoomReleaseNotesExtractor.zoomReleaseText(
+      ReleaseNotesMarkup.relevantChangelogText(
         fromHTML: html,
         version: "7.1.0",
         pageURL: URL(
-          string: "https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0061222")!
+          string: "https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0061222")!,
+        allowFirstSectionFallback: false
       ))
 
     XCTAssertTrue(text.contains("Desktop meeting controls"))
@@ -454,6 +638,21 @@ final class ReleaseNotesPipelineTest: XCTestCase {
     ).load()
     XCTAssertEqual(notModified.origin, .remoteCache)
     XCTAssertEqual(notModified.document.definitions.first?.keys, ["remote-app"])
+
+    // Validators and offline results belong to one endpoint, even when two
+    // feeds share a signing key.
+    let otherURL = URL(string: "https://catalog.example.com/preview.json")!
+    let probe = CatalogRequestProbe(
+      response: Self.httpResponse(
+        url: otherURL, statusCode: 304, data: Data()))
+    let changed = try await SignedReleaseNotesCatalogClient(
+      configuration: .init(
+        isEnabled: true, remoteURL: otherURL, publicKey: fixture.publicKey,
+        maximumEnvelopeSize: 64 * 1_024),
+      bundledCatalogData: fixture.bundled, loader: probe, cache: cache
+    ).load()
+    XCTAssertNil(probe.request.withLock { $0?.value(forHTTPHeaderField: "If-None-Match") })
+    XCTAssertEqual(changed.origin, .bundledFallback(.http))
   }
 
   private static func httpResponse(url: URL, data: Data) -> ReleaseNotesFetchResponse {
@@ -492,12 +691,16 @@ final class ReleaseNotesPipelineTest: XCTestCase {
     )
   }
 
-  private func makeSignedCatalogFixture(schemaVersion: Int) throws -> SignedCatalogFixture {
+  private func makeSignedCatalogFixture(
+    schemaVersion: Int, document: ReleaseNotesCatalogDocument? = nil
+  ) throws -> SignedCatalogFixture {
     let bundled = try JSONEncoder().encode([Self.catalogDefinition(key: "bundled-app")])
-    let remoteDocument = ReleaseNotesCatalogDocument(
-      schemaVersion: schemaVersion,
-      definitions: [Self.catalogDefinition(key: "remote-app")]
-    )
+    let remoteDocument =
+      document
+      ?? ReleaseNotesCatalogDocument(
+        schemaVersion: schemaVersion,
+        definitions: [Self.catalogDefinition(key: "remote-app")]
+      )
     let payload = try JSONEncoder().encode(remoteDocument)
     let privateKey = Curve25519.Signing.PrivateKey()
     let envelope = SignedReleaseNotesCatalogEnvelope(
@@ -527,24 +730,6 @@ final class ReleaseNotesPipelineTest: XCTestCase {
 
 }
 
-private final class ReleaseNotesBytesProtocol: URLProtocol, @unchecked Sendable {
-  static let body = Data((0..<(32 * 1_024 + 7)).map { UInt8(truncatingIfNeeded: $0) })
-
-  override class func canInit(with request: URLRequest) -> Bool { true }
-  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-  override func startLoading() {
-    let url = request.url!
-    let headers = url.lastPathComponent == "understated" ? ["Content-Length": "1"] : [:]
-    let response = HTTPURLResponse(
-      url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
-    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: Self.body)
-    client?.urlProtocolDidFinishLoading(self)
-  }
-
-  override func stopLoading() {}
-}
-
 private struct SignedCatalogFixture {
   let url: URL
   let publicKey: Data
@@ -559,6 +744,25 @@ private struct StubReleaseNotesLoader: ReleaseNotesHTTPDataLoading {
     -> ReleaseNotesFetchResponse
   {
     response
+  }
+}
+
+private final class CatalogRequestProbe: ReleaseNotesHTTPDataLoading {
+  let request = Mutex<URLRequest?>(nil)
+  let response: ReleaseNotesFetchResponse
+
+  let onRequest: @Sendable () async -> Void
+  init(response: ReleaseNotesFetchResponse, onRequest: @escaping @Sendable () async -> Void = {}) {
+    self.response = response
+    self.onRequest = onRequest
+  }
+
+  func load(_ request: URLRequest, maximumResponseSize: Int) async throws
+    -> ReleaseNotesFetchResponse
+  {
+    self.request.withLock { $0 = request }
+    await onRequest()
+    return response
   }
 }
 

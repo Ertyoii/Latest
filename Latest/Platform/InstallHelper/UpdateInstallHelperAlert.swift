@@ -1,18 +1,19 @@
 // Copyright © 2026 Max Langer and ertyoii. Licensed under GPL-3.0; see LICENSE.md.
 
-import Combine
 import Foundation
+import Observation
 import SwiftUI
 
 /// Only interrupted updates reach this sheet. A healthy helper stays out of the way.
 @MainActor
-final class UpdateInstallHelperAlert: ObservableObject {
+@Observable
+final class UpdateInstallHelperAlert {
   static let shared = UpdateInstallHelperAlert()
-  @Published var isPresented = false
-  @Published private(set) var isChecking = false
-  @Published private var error = InstallHelperError.installHelperNotRegistered
-  private var updates: [(url: URL, start: () -> Void)] = []
-  private var checkTask: Task<Void, Never>?
+  var isPresented = false
+  private(set) var isChecking = false
+  private var error = InstallHelperError.installHelperNotRegistered
+  @ObservationIgnored private var updates: [(url: URL, start: () -> Void)] = []
+  @ObservationIgnored private var checkTask: Task<Void, Never>?
   private let helper: any InstallHelperServicing
   private let workspace: any ApplicationWorkspace
 
@@ -103,7 +104,7 @@ final class UpdateInstallHelperAlert: ObservableObject {
 }
 
 struct UpdateInstallHelperPresentation: ViewModifier {
-  @ObservedObject var presenter: UpdateInstallHelperAlert = .shared
+  @Bindable var presenter: UpdateInstallHelperAlert = .shared
   @Environment(\.scenePhase) private var scenePhase
 
   func body(content: Content) -> some View {

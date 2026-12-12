@@ -75,6 +75,29 @@ final class AppUpdatingBoundaryTest: XCTestCase {
       weakModel, "The observation task must not retain its owner across stream suspension")
   }
 
+  func testFailureAlertCanBeDismissedAndReopenedWithoutStartingARetry() async throws {
+    let attempts = Mutex(0)
+    let app = makeApp(action: .builtIn { _ in attempts.withLock { $0 += 1 } })
+    let queue = UpdateQueue()
+    let model = UpdateActionViewModel(app: app, updating: AppUpdateService(queue: queue))
+    let operation = UpdateOperation(appIdentifier: app.identifier)
+    queue.addOperation(operation)
+    try await waitForHelper { operation.isExecuting }
+    let error = URLError(.cannotConnectToHost)
+    operation.finish(with: error)
+    try await waitForHelper { model.presentation == .failed(error.localizedDescription) }
+    model.performAction()
+    XCTAssertTrue(model.isPresentingError)
+    XCTAssertEqual(model.presentedError, error.localizedDescription)
+    model.isPresentingError = false
+    XCTAssertNil(model.presentedError)
+    model.performAction()
+    XCTAssertTrue(model.isPresentingError)
+    XCTAssertEqual(attempts.withLock { $0 }, 0)
+    model.retry()
+    XCTAssertEqual(attempts.withLock { $0 }, 1)
+  }
+
   func testStoreFailureRetainsProductPageAfterReselectionAndClearsOnRetry() async throws {
     let attempts = Mutex(0)
     let app = makeTestApp(

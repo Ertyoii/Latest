@@ -1,5 +1,5 @@
 //
-//  AppStoreUpdateCheckerOperation.swift
+//  AppStoreUpdateChecker.swift
 //  Latest
 //
 //  Created by Max Langer on 03.10.19.
@@ -7,7 +7,7 @@
 //
 
 import AppKit
-import ServiceManagement
+import Darwin
 
 private let malformedURLError = NSError(domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL)
 
@@ -34,27 +34,18 @@ private enum AppStoreLookupCacheValue {
 private actor AppStoreLookupCache {
   static let shared = AppStoreLookupCache()
 
-  private struct Entry {
-    let value: AppStoreLookupCacheValue
-    let expiresAt: Date
-    var lastAccessedAt: Date
-  }
-
   private struct InFlightLookup {
     let id: UUID
     let task: Task<AppStoreEntry, Error>
   }
 
-  private var values = [AppStoreLookupCacheKey: Entry]()
+  private var values = ExpiringCache<AppStoreLookupCacheKey, AppStoreLookupCacheValue>(
+    countLimit: 512, costLimit: 8 * 1_024 * 1_024)
   private var inFlightTasks = [AppStoreLookupCacheKey: InFlightLookup]()
   private var generation = 0
-  private let successfulLookupLifetime: TimeInterval = 15 * 60
-  private let unavailableLookupLifetime: TimeInterval = 2 * 60
-  private let maximumEntryCount = 512
-
   func removeAll() {
     generation &+= 1
-    values.removeAll(keepingCapacity: true)
+    values.removeAll()
     inFlightTasks.values.forEach { $0.task.cancel() }
     inFlightTasks.removeAll(keepingCapacity: true)
   }
@@ -63,7 +54,7 @@ private actor AppStoreLookupCache {
     for key: AppStoreLookupCacheKey, loader: @escaping @Sendable () async throws -> AppStoreEntry
   ) async throws -> AppStoreEntry {
     try Task.checkCancellation()
-    if let value = cachedValue(for: key, at: Date()) {
+    if let value = values.value(for: key) {
       return try value.result.get()
     }
 
@@ -79,12 +70,12 @@ private actor AppStoreLookupCache {
         let entry = try await loader()
         try Task.checkCancellation()
         if taskGeneration == generation {
-          store(.entry(entry), for: key, lifetime: successfulLookupLifetime)
+          values.store(.entry(entry), for: key, lifetime: .seconds(15 * 60), cost: entry.cacheCost)
         }
         return entry
       } catch let error as LatestError {
         if taskGeneration == generation, case .updateInfoUnavailable = error {
-          store(.unavailable, for: key, lifetime: unavailableLookupLifetime)
+          values.store(.unavailable, for: key, lifetime: .seconds(2 * 60))
         }
         throw error
       }
@@ -98,52 +89,10 @@ private actor AppStoreLookupCache {
     inFlightTasks[key] = nil
   }
 
-  private func cachedValue(for key: AppStoreLookupCacheKey, at date: Date)
-    -> AppStoreLookupCacheValue?
-  {
-    guard var entry = values[key] else { return nil }
-    guard entry.expiresAt > date else {
-      values[key] = nil
-      return nil
-    }
-    entry.lastAccessedAt = date
-    values[key] = entry
-    return entry.value
-  }
-
-  private func store(
-    _ value: AppStoreLookupCacheValue, for key: AppStoreLookupCacheKey, lifetime: TimeInterval
-  ) {
-    let now = Date()
-    pruneExpiredEntries(at: now)
-    values[key] = Entry(
-      value: value,
-      expiresAt: now.addingTimeInterval(lifetime),
-      lastAccessedAt: now
-    )
-
-    while values.count > maximumEntryCount {
-      guard
-        let leastRecentlyUsedKey = values.min(by: {
-          $0.value.lastAccessedAt < $1.value.lastAccessedAt
-        })?.key
-      else { return }
-      values[leastRecentlyUsedKey] = nil
-    }
-  }
-
-  private func pruneExpiredEntries(at date: Date) {
-    let expiredKeys = values.compactMap { key, entry in
-      entry.expiresAt <= date ? key : nil
-    }
-    for key in expiredKeys {
-      values[key] = nil
-    }
-  }
 }
 
-private final class AppStoreLookupClient: Sendable {
-  private let endpoint = URL(string: "https://itunes.apple.com/lookup")
+private struct AppStoreLookupClient: Sendable {
+  private static let endpoint = URL(string: "https://itunes.apple.com/lookup")
   private let cache = AppStoreLookupCache.shared
   private let session: URLSession
 
@@ -176,7 +125,7 @@ private final class AppStoreLookupClient: Sendable {
       bundleIdentifier: bundleIdentifier, countryCode: countryCode, entityType: entityType)
 
     return try await cache.entry(for: cacheKey) {
-      guard let endpoint = self.endpoint else {
+      guard let endpoint = Self.endpoint else {
         throw malformedURLError
       }
 
@@ -196,35 +145,34 @@ private final class AppStoreLookupClient: Sendable {
 
       let request = URLRequest(
         url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-      let (data, response) = try await self.session.data(for: request)
-      guard let http = response as? HTTPURLResponse else {
+      let (data, response) = try await self.session.data(
+        for: request, maximumResponseSize: 4 * 1024 * 1024)
+      guard let http = response as? HTTPURLResponse, http.url?.isHTTPSWithoutCredentials == true
+      else {
         throw URLError(.badServerResponse)
       }
       if http.statusCode == 404 { throw LatestError.updateInfoUnavailable }
-      guard (200..<300).contains(http.statusCode) else {
+      guard http.statusCode == 200 else {
         throw URLError(.badServerResponse)
       }
       guard let entry = try JSONDecoder().decode(EntryList.self, from: data).results.first else {
         throw LatestError.updateInfoUnavailable
       }
+      guard
+        AppStoreUpdateChecker.lookupBundleIdentifiers(for: bundleIdentifier)
+          .contains(entry.bundleIdentifier)
+      else { throw URLError(.badServerResponse) }
       return entry
     }
   }
 }
 
-/// Async update checking for a Mac App Store app. The historical type name is
-/// retained for API compatibility, but checking is no longer an Operation.
-final class AppStoreUpdateCheckerOperation: Sendable {
+struct AppStoreUpdateChecker: Sendable {
   static func invalidateLookupCache() async {
     await AppStoreLookupCache.shared.removeAll()
   }
 
   // MARK: - Update Check
-
-  static func canPerformUpdateCheck(forAppAt url: URL) -> Bool {
-    // Mac Apps contain a receipt, iOS apps are only available via the Mac App Store
-    return AppStoreReceipt.existingURL(forAppAt: url) != nil
-  }
 
   init(with app: App.Bundle, session: URLSession = .shared) {
     self.app = app
@@ -234,35 +182,33 @@ final class AppStoreUpdateCheckerOperation: Sendable {
   private let lookupClient: AppStoreLookupClient
 
   /// The bundle to be checked for updates.
-  fileprivate let app: App.Bundle
+  private let app: App.Bundle
 
   func check() async throws -> App.Update {
     guard !app.bundleIdentifier.contains("com.apple.InstallAssistant") else {
       throw LatestError.updateInfoUnavailable
     }
     try Task.checkCancellation()
-    let entry = try await fetchAppInfo()
+    // Use a single receipt snapshot for both lookup and update capability.
+    let wrapped = Self.isIOSAppBundle(at: app.fileURL)
+    let entry = try await lookupClient.lookup(
+      bundleIdentifiers: Self.lookupBundleIdentifiers(for: app.bundleIdentifier),
+      entityTypes: Self.lookupEntityTypes(isIOSAppBundle: wrapped))
     try Task.checkCancellation()
-    return update(from: entry)
+    return update(from: entry, wrapped: wrapped)
   }
 
   // MARK: - Bundle Operations
 
   /// Returns whether the app at the given URL is an iOS app wrapped to run on macOS.
   static func isIOSAppBundle(at url: URL) -> Bool {
-    // iOS apps are wrapped inside a macOS bundle
-    guard let receiptURL = AppStoreReceipt.existingURL(forAppAt: url) else {
-      return false
-    }
-
-    return AppStoreReceipt.isWrappedIOSReceipt(receiptURL, forAppAt: url)
+    guard url.pathExtension.lowercased() == "app",
+      case .wrapped = AppStoreReceipt.find(inContentsAt: url.path + "/Contents")
+    else { return false }
+    return true
   }
 
   /// Returns the App Store lookup entities to try, in priority order.
-  static func lookupEntityTypes(forAppAt url: URL) -> [String] {
-    return lookupEntityTypes(isIOSAppBundle: isIOSAppBundle(at: url))
-  }
-
   static func lookupEntityTypes(isIOSAppBundle: Bool) -> [String] {
     // Wrapped iOS apps never resolve as native desktop software, so skip the guaranteed miss.
     if isIOSAppBundle {
@@ -284,75 +230,44 @@ final class AppStoreUpdateCheckerOperation: Sendable {
 
 }
 
-enum AppStoreReceipt {
-  static func url(forAppAt appURL: URL) -> URL? {
-    if let existingReceiptURL = existingURL(forAppAt: appURL) {
-      return existingReceiptURL
-    }
+enum AppStoreReceipt: Equatable, Sendable {
+  case standard
+  case wrapped(URL)
 
-    guard appURL.pathExtension.lowercased() == "app" else { return nil }
-    return standardReceiptURL(forAppAt: appURL)
-  }
+  /// Check the standard receipt first, including during a wrapped-to-native upgrade.
+  /// The common native path needs no URLs and no recursive walk.
+  static func find(inContentsAt path: String, previous: Self? = nil) -> Self? {
+    if access(path + "/_MASReceipt/receipt", F_OK) == 0 { return .standard }
 
-  static func existingURL(forAppAt appURL: URL, fileManager: FileManager = .default) -> URL? {
-    guard appURL.pathExtension.lowercased() == "app" else { return nil }
-
-    let standardURL = standardReceiptURL(forAppAt: appURL)
-    if fileManager.fileExists(atPath: standardURL.path) {
-      return standardURL
-    }
-
-    return wrappedIOSReceiptURL(forAppAt: appURL, fileManager: fileManager)
-  }
-
-  static func standardReceiptURL(forAppAt appURL: URL) -> URL {
-    appURL.appendingPathComponent("Contents/_MASReceipt/receipt", isDirectory: false)
-  }
-
-  static func isWrappedIOSReceipt(_ receiptURL: URL, forAppAt appURL: URL) -> Bool {
-    let wrapperURL = appURL.appendingPathComponent("Contents/Wrapper", isDirectory: true)
-      .standardizedFileURL
-    let wrapperPath = wrapperURL.path.hasSuffix("/") ? wrapperURL.path : wrapperURL.path + "/"
-    return receiptURL.standardizedFileURL.path.hasPrefix(wrapperPath)
-  }
-
-  private static func wrappedIOSReceiptURL(forAppAt appURL: URL, fileManager: FileManager) -> URL? {
-    let wrapperURL = appURL.appendingPathComponent("Contents/Wrapper", isDirectory: true)
-    guard fileManager.fileExists(atPath: wrapperURL.path) else {
-      return nil
+    let wrapper = path + "/Wrapper"
+    guard access(wrapper, F_OK) == 0 else { return nil }
+    if case .wrapped(let receipt) = previous, receipt.path.hasPrefix(wrapper + "/"),
+      access(receipt.path, F_OK) == 0
+    {
+      return previous
     }
 
     guard
-      let enumerator = fileManager.enumerator(
-        at: wrapperURL,
-        includingPropertiesForKeys: [.isRegularFileKey],
-        options: [.skipsHiddenFiles]
-      )
-    else {
-      return nil
-    }
-
-    for case let url as URL in enumerator {
-      guard url.lastPathComponent == "receipt",
-        url.deletingLastPathComponent().lastPathComponent == "_MASReceipt"
-      else {
-        continue
+      let files = FileManager.default.enumerator(
+        at: URL(filePath: wrapper, directoryHint: .isDirectory),
+        includingPropertiesForKeys: [], options: [.skipsHiddenFiles])
+    else { return nil }
+    for case let url as URL in files where url.lastPathComponent == "receipt" {
+      if url.deletingLastPathComponent().lastPathComponent == "_MASReceipt" {
+        return .wrapped(url)
       }
-
-      return url
     }
-
     return nil
   }
 }
 
-extension AppStoreUpdateCheckerOperation {
+extension AppStoreUpdateChecker {
 
   /// Returns a proper update object from the given app store entry.
-  private func update(from entry: AppStoreEntry) -> App.Update {
+  private func update(from entry: AppStoreEntry, wrapped: Bool) -> App.Update {
     let version = Version(versionNumber: entry.versionNumber, buildNumber: nil)
     let action: App.Update.Action =
-      if Self.isIOSAppBundle(at: app.fileURL) {
+      if wrapped {
         // iOS Apps: Open App Store page where the user can update manually. The update operation does not work for them.
         .external(
           label: NSLocalizedString(
@@ -387,15 +302,6 @@ extension AppStoreUpdateCheckerOperation {
     Task { @MainActor in NSWorkspace.shared.open(entry.pageURL) }
   }
 
-  /// Fetches update info using the App Store lookup entities in priority order.
-  private func fetchAppInfo() async throws -> AppStoreEntry {
-    // For native Mac apps, prefer `desktopSoftware` because `macSoftware` can return broader Catalyst or iOS metadata. Wrapped iOS apps skip the desktop request above.
-    try await lookupClient.lookup(
-      bundleIdentifiers: Self.lookupBundleIdentifiers(for: app.bundleIdentifier),
-      entityTypes: Self.lookupEntityTypes(forAppAt: app.fileURL)
-    )
-  }
-
 }
 
 // MARK: - Decoding
@@ -409,7 +315,9 @@ private struct EntryList: Decodable {
 }
 
 /// Object representing a single entry in fetched information from the app store.
-private struct AppStoreEntry: Decodable, Sendable {
+struct AppStoreEntry: Decodable, Sendable {
+
+  let bundleIdentifier: String
 
   /// The version number of the entry.
   let versionNumber: String
@@ -432,6 +340,7 @@ private struct AppStoreEntry: Decodable, Sendable {
   // MARK: - Decoding
 
   enum CodingKeys: String, CodingKey {
+    case bundleIdentifier = "bundleId"
     case versionNumber = "version"
     case releaseNotes = "releaseNotes"
     case date = "currentVersionReleaseDate"
@@ -443,26 +352,31 @@ private struct AppStoreEntry: Decodable, Sendable {
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
 
+    self.bundleIdentifier = try container.decode(String.self, forKey: .bundleIdentifier)
     self.versionNumber = try container.decode(String.self, forKey: .versionNumber)
 
     let releaseNotes = try container.decodeIfPresent(String.self, forKey: .releaseNotes)
-    self.releaseNotesContent = releaseNotes?.replacingOccurrences(
-      of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
-
-    if let date = try container.decodeIfPresent(String.self, forKey: .date) {
-      self.date = Self.dateFormatter.date(from: date)
+    if let releaseNotes, releaseNotes.utf8.contains(UInt8(ascii: "<")) {
+      self.releaseNotesContent = releaseNotes.replacingOccurrences(
+        of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
     } else {
-      self.date = nil
+      self.releaseNotesContent = releaseNotes
     }
-
-    let pageURL = try container.decode(String.self, forKey: .pageURL)
-    guard let url = URL(string: pageURL.replacingOccurrences(of: "https", with: "macappstore"))
-    else {
-      throw malformedURLError
-    }
-    self.pageURL = url
+    self.date = try container.decodeIfPresent(String.self, forKey: .date)
+      .flatMap { try? Date($0, strategy: .iso8601) }
 
     self.appStoreIdentifier = try container.decode(UInt64.self, forKey: .appStoreIdentifier)
+    let pageURL = try container.decode(String.self, forKey: .pageURL)
+    guard appStoreIdentifier > 0,
+      var components = URLComponents(string: pageURL), let url = components.url,
+      url.isHTTPSWithoutCredentials, components.port == nil,
+      let host = components.host?.lowercased(),
+      host == "apps.apple.com" || host == "itunes.apple.com",
+      url.lastPathComponent == "id\(appStoreIdentifier)"
+    else { throw URLError(.badServerResponse) }
+    components.scheme = "macappstore"
+    guard let storeURL = components.url else { throw URLError(.badServerResponse) }
+    self.pageURL = storeURL
 
     let osVersionString = try container.decode(String.self, forKey: .minimumOSVersion)
     self.minimumOSVersion = try OperatingSystemVersion(string: osVersionString)
@@ -479,16 +393,9 @@ private struct AppStoreEntry: Decodable, Sendable {
     return nil
   }
 
-  private static let dateFormatter: DateFormatter = {
-    // Setup date formatter
-    let dateFormatter = DateFormatter()
-    dateFormatter.locale = Locale(identifier: "en_US")
-
-    // Example of the date format: Mon, 28 Nov 2016 14:00:00 +0100
-    // This is problematic, because some developers use other date formats
-    dateFormatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZ"
-
-    return dateFormatter
-  }()
+  var cacheCost: Int {
+    bundleIdentifier.utf8.count + versionNumber.utf8.count + pageURL.absoluteString.utf8.count
+      + (releaseNotesContent?.utf8.count ?? 0)
+  }
 
 }

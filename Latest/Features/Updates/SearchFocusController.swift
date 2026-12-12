@@ -9,13 +9,14 @@
 //  Licensed under GPL-3.0; see LICENSE.md.
 
 import AppKit
-import Combine
+import Observation
 
 @MainActor
-final class SearchFocusController: ObservableObject {
-  @Published private(set) var request: UInt?
-  private weak var previousWindow: NSWindow?
-  private weak var previousResponder: NSResponder?
+@Observable
+final class SearchFocusController {
+  private(set) var request: UInt?
+  @ObservationIgnored private weak var previousWindow: NSWindow?
+  @ObservationIgnored private weak var previousResponder: NSResponder?
 
   func focus() {
     if let window = NSApp.keyWindow, let responder = window.firstResponder,

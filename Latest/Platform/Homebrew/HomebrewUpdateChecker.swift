@@ -1,5 +1,5 @@
 //
-//  HomebrewCheckerOperation.swift
+//  HomebrewUpdateChecker.swift
 //  Latest
 //
 //  Created by Max Langer on 12.03.22.
@@ -8,9 +8,8 @@
 
 import Foundation
 
-/// Async update checking via Homebrew. The historical type name is retained to
-/// avoid needless source churn, but checking is no longer an Operation.
-final class HomebrewCheckerOperation: Sendable {
+/// Handles direct vendor feeds and shared Homebrew catalog lookups.
+struct HomebrewUpdateChecker: Sendable {
 
   private let bundle: App.Bundle
   private let repository: UpdateRepository?
@@ -39,6 +38,7 @@ final class HomebrewCheckerOperation: Sendable {
     case .delta:
       let source = AppDownloadSource.delta
       let release = try await source.release()
+      try Task.checkCancellation()
       return App.Update(
         app: bundle, remoteVersion: release.version, minimumOSVersion: nil,
         source: .directDownload, date: nil,
@@ -55,10 +55,9 @@ final class HomebrewCheckerOperation: Sendable {
       throw LatestError.updateInfoUnavailable
     }
 
-    guard let entry = await repository.entry(for: bundle) else {
-      throw LatestError.updateInfoUnavailable
-    }
+    let match = await repository.entry(for: bundle)
     try Task.checkCancellation()
+    guard let entry = match else { throw LatestError.updateInfoUnavailable }
     let version = entry.version
     let releaseNotes =
       ReleaseNotesSourceCatalog.releaseNotes(

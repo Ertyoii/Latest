@@ -11,8 +11,9 @@ import AppKit
 import SwiftUI
 
 struct LatestApplication: SwiftUI.App {
-  @NSApplicationDelegateAdaptor(LatestApplicationDelegate.self)
-  private var applicationDelegate
+  // SwiftUI installs the delegate at launch and forwards window termination events.
+  // swiftlint:disable:next unused_declaration
+  @NSApplicationDelegateAdaptor private var applicationDelegate: LatestApplicationDelegate
 
   @AppStorage(ApplicationAppearance.storageKey)
   private var appearanceRawValue = ApplicationAppearance.system.rawValue

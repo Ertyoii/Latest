@@ -14,6 +14,28 @@ import XCTest
 @testable import Latest
 
 final class ReleaseNotesMarkupTest: XCTestCase {
+  func testLinksAndLabelsSurviveMalformedMarkdownAndUnicode() {
+    let malformed = String(repeating: "[", count: 16_000) + "] end"
+    XCTAssertFalse(ReleaseNotesMarkup.prefersMarkdown(malformed))
+    XCTAssertEqual(ReleaseNotesMarkup.cleaningInlineMarkdown(in: malformed), malformed)
+    let links = "![Icon](image) [![说明](image)](link) [Café 👩‍💻](a) ![](img) [empty]()"
+    XCTAssertTrue(ReleaseNotesMarkup.prefersMarkdown("[说明](link)"))
+    XCTAssertEqual(
+      ReleaseNotesMarkup.cleaningInlineMarkdown(in: malformed + links),
+      malformed + "Icon 说明 Café 👩‍💻  [empty]()")
+    XCTAssertEqual(
+      ReleaseNotesMarkup.cleaningInlineMarkdown(in: "[first](a) [text](unfinished"),
+      "first [text](unfinished")
+  }
+
+  func testListNormalizationKeepsBlankLinesAndIndependentMarkers() {
+    let blanks = String(repeating: "\n", count: 16_000)
+    let text = "-\n- Item\n" + blanks + "  • New\n  - * Changed"
+    XCTAssertTrue(ReleaseNotesMarkup.prefersMarkdown(text))
+    XCTAssertEqual(
+      ReleaseNotesMarkup.structuredMarkdown(text), "-\n- Item\n" + blanks + "  - New\n  - Changed")
+  }
+
   func testEntitiesAreDecodedExactlyOnce() {
     XCTAssertEqual(
       ReleaseNotesMarkup.decodingHTMLEntities(
@@ -23,65 +45,33 @@ final class ReleaseNotesMarkupTest: XCTestCase {
       "&#39; &lt; < & &unknown; 🚀 🚀 🚀 &#xD800; &#999999999999;")
   }
 
-  func testHTMLFormattingPreservesFencedAndInlineCodeLiterals() {
-    let markdown = """
-      # Release 2.0
-      Fixed rendering with <strong>emphasis</strong>.
+  func testEntitiesKeepMalformedReferencesAndUnicodeBoundariesIntact() {
+    let malformed = "&#; &#x; &#+1; &#-0; &#x+41; &#x110000; &amp &unknown; &hellip"
+    let prefix = String(repeating: "&", count: 10_000)
+    XCTAssertEqual(
+      ReleaseNotesMarkup.decodingHTMLEntities(
+        in: prefix + "&hellip;👍🏽&nbsp;&#00065;&middot;&amp;\u{301} " + malformed),
+      prefix + "…👍🏽 A·&\u{301} " + malformed)
+  }
 
-      ````html
-      <strong>literal</strong>
-      ```
-      <i>still literal</i>
-      ````
-
-      Inline `<b>literal</b>` and ``<code>`nested`</code>``.
+  func testVisibleTextSkipsQuotedMarkupCommentsAndHiddenContainers() {
+    let html = """
+      <!doctype html><h2 title="text > <h2>unrelated</h2>">Version&nbsp;2.4</h2>
+      <!-- <h2>Other release</h2> -->
+      <script>const x = "<p>old version</p>"</script><style>ignore me</style>
+      <noscript>fallback only</noscript><svg><svg>icon</svg>label</svg>
+      <ul><li>Fix &amp; polish.</li><li>保留　文字 🚀<br class='break'>second line</li></ul>
+      <p>1 &lt; 2 and 3 &gt; 2</p><p>2 < 3 > 1</p><script>unfinished
       """
-    let content = ReleaseNotesContent(ReleaseNotesDocument.prepare(markdown))
-    for literal in [
-      "<strong>literal</strong>", "<i>still literal</i>", "<b>literal</b>", "<code>`nested`</code>",
-    ] {
-      XCTAssertTrue(
-        content.runs.contains { $0.text.contains(literal) && $0.style?.monospaced == true }, literal
-      )
-    }
-    XCTAssertTrue(content.runs.contains { $0.text == "emphasis" && $0.style?.bold == true })
+    XCTAssertEqual(
+      ReleaseNotesMarkup.plainText(fromHTML: html),
+      "Version 2.4\n- Fix & polish.\n- 保留　文字 🚀\nsecond line\n1 < 2 and 3 > 2\n2 < 3 > 1")
+    XCTAssertNil(ReleaseNotesMarkup.plainText(fromHTML: "<!-- unfinished <p>hidden</p>"))
+    XCTAssertEqual(
+      ReleaseNotesMarkup.plainText(fromHTML: "One\t   two&#10;three&nbsp; &nbsp;four"),
+      "One two\nthree four")
   }
 
-  func testCodeShieldingRespectsMarkdownBlockBoundariesAndMixedFormatting() {
-    for markdown in [
-      "`before\n\nFixed <strong>important</strong> changes.\n\nafter`",
-      "```<b>literal</b>```\nFixed <strong>important</strong>.",
-      "<strong>important `<i>literal</i>`</strong>",
-      "Fixed <strong>important\ncontinued</strong> changes.",
-      "你好🙂 `🚀 <i>literal</i>` and <strong>important</strong>.",
-      "Inline `<i>literal</i>🚀` and <strong>important</strong>.",
-      "Inline `<i>literal</i>e\u{301}` and <strong>important</strong>.",
-    ] {
-      let content = ReleaseNotesContent(ReleaseNotesDocument.prepare(markdown))
-      XCTAssertTrue(
-        content.runs.contains { $0.text.contains("important") && $0.style?.bold == true }, markdown)
-      XCTAssertFalse(content.string.contains("�"), "Preserve complete Unicode scalars")
-      if markdown.contains("<i>literal</i>") {
-        XCTAssertTrue(
-          content.runs.contains {
-            $0.text.contains("<i>literal</i>") && $0.style?.monospaced == true
-          })
-      }
-    }
-  }
-
-  func testCodeAfterDownloadButtonPreservesHTMLAcrossLineEndings() {
-    let button = "<a href=\"download\"><img src=\"badge.png\"></a>"
-    for newline in ["\n", "\r\n", "\r"] {
-      let markdown = [button, "```html", button, "```"].joined(separator: newline)
-      let content = ReleaseNotesContent(ReleaseNotesDocument.prepare(markdown))
-      XCTAssertEqual(content.string.trimmingCharacters(in: .whitespacesAndNewlines), button)
-      XCTAssertTrue(
-        content.runs.contains { $0.text.contains(button) && $0.style?.monospaced == true })
-    }
-  }
-
-  @MainActor
   func testZoomKeepsTheMacFixWhenTwoPatchVersionsShareAReleaseDate() async throws {
     let html = """
       <h2>September 24, 2026</h2>
@@ -146,19 +136,36 @@ final class ReleaseNotesMarkupTest: XCTestCase {
     let second = "<article><p>Second release.</p></article>"
     let html = "Before" + first + second + "<article>Unclosed"
     let element = try XCTUnwrap(
-      ReleaseNotesMarkup.nextHTMLElement(in: html, tagName: "article", searchStart: html.startIndex)
+      ReleaseNotesMarkup.firstElement(in: html, tag: .article, startingAt: html.startIndex)
     )
     XCTAssertEqual(String(html[element.range]), first)
     XCTAssertEqual(
       String(html[element.contentRange]),
       "<h2>版本 🚀</h2><article>Nested fix</article><p>First release.</p>")
     let sibling = try XCTUnwrap(
-      ReleaseNotesMarkup.nextHTMLElement(
-        in: html, tagName: "article", searchStart: element.range.upperBound))
+      ReleaseNotesMarkup.firstElement(
+        in: html, tag: .article, startingAt: element.range.upperBound))
     XCTAssertEqual(String(html[sibling.range]), second)
     XCTAssertNil(
-      ReleaseNotesMarkup.nextHTMLElement(
-        in: html, tagName: "article", searchStart: sibling.range.upperBound))
+      ReleaseNotesMarkup.firstElement(
+        in: html, tag: .article, startingAt: sibling.range.upperBound))
+  }
+
+  func testElementSelectionIgnoresScriptStyleAndQuotedAttributeExamples() throws {
+    let example = "<article><h2>Version 4.1</h2><p>This example is hidden.</p></article>"
+    let expected = "<article class='mac'><h2>4.1</h2><p>Fixed export on macOS.</p></article>"
+    let page = """
+      🌍<script>const example = '\(example)'</script>
+      <STYLE>.item::before { content: "\(example)" }</STYLE>
+      <span title='\(example)'>Example</span>
+      \(expected)
+      """
+    let element = try XCTUnwrap(ReleaseNotesMarkup.firstElement(in: page, tag: .article))
+    XCTAssertEqual(String(page[element.range]), expected)
+    for malformed in ["<!--", "<script>", "<style>", "<div title=\"", "<article>"] {
+      let malformedPage = malformed + example
+      XCTAssertNil(ReleaseNotesMarkup.firstElement(in: malformedPage, tag: .article))
+    }
   }
 
   func testDuplicateReleaseTitlesPreserveBodyAndBlankLines() {
@@ -167,7 +174,7 @@ final class ReleaseNotesMarkupTest: XCTestCase {
       ReleaseNotesMarkup.removingDuplicateLeadingLines(repeated),
       "# Version 2\nFixed crashes.\n\nImproved startup.")
     XCTAssertEqual(
-      ReleaseNotesProvider.deduplicating(title: "Version 2", in: repeated),
+      ReleaseNotesRemote.deduplicating(title: "Version 2", in: repeated),
       "Fixed crashes.\n\nImproved startup.")
     XCTAssertEqual(ReleaseNotesMarkup.removingDuplicateLeadingLines("\n\nBody"), "\n\nBody")
   }
@@ -185,7 +192,7 @@ final class ReleaseNotesMarkupTest: XCTestCase {
       <details>
       ```
       """
-    let text = ReleaseNotesContent(ReleaseNotesDocument.prepare(source))
+    let text = ReleaseNotesDocument.prepare(source)
       .string
     XCTAssertTrue(text.contains("Contributors"))
     XCTAssertTrue(text.contains("Fixed console zooming"))
@@ -228,8 +235,9 @@ final class ReleaseNotesMarkupTest: XCTestCase {
       <h3>Resolved issues</h3><p>Fixed a meeting audio crash.</p>
       """
     let text = try XCTUnwrap(
-      ZoomReleaseNotesExtractor.zoomReleaseText(
-        fromHTML: html, version: "7.1.5", pageURL: URL(string: "https://support.zoom.com/notes")!))
+      ReleaseNotesMarkup.relevantChangelogText(
+        fromHTML: html, version: "7.1.5", pageURL: URL(string: "https://support.zoom.com/notes")!,
+        allowFirstSectionFallback: false))
     XCTAssertTrue(text.hasPrefix("Zoom 7.1.5"))
     XCTAssertTrue(text.contains("meeting audio crash"))
     XCTAssertFalse(text.contains("Older security fix"))
@@ -270,51 +278,31 @@ final class ReleaseNotesMarkupTest: XCTestCase {
     XCTAssertFalse(selected.contains("Old notes"))
   }
 
-  func testListContinuationDoesNotRepeatBullet() {
-    let text = ReleaseNotesContent(
-      ReleaseNotesDocument.prepare(
-        "- First paragraph.\n\n  Continuation paragraph.\n\n- Next item."))
-    XCTAssertEqual(text.string.filter { $0 == "•" }.count, 2)
-  }
-
-  func testEquivalentHTMLAndMarkdownPreserveStructure() throws {
-    let html = """
-      <h2>Fixes</h2><ul><li><strong>Fixed</strong> the <a href="https://example.com/issues/1">editor</a>.
-      <ul><li>Keep <code>code_names</code> and <em>emphasis</em>.</li></ul></li></ul>
-      <p>A second paragraph &rsquo; &mdash; &copy;.</p>
+  func testReleaseMatchPriorityAndShortenedVersions() {
+    let source = """
+      Version 4.7 Windows
+      Fixed the Windows shell.
+      ## 4.7
+      Generic fixes.
+      4.7 macOS
+      Improved the Mac editor.
+      4.8
+      More improvements.
       """
-    let markdown = """
-      ## Fixes
-
-      - **Fixed** the [editor](https://example.com/issues/1).
-          - Keep `code_names` and *emphasis*.
-
-      A second paragraph ’ — ©.
-      """
-    let htmlText = try ReleaseNotesMarkup.attributedString(from: html, baseURL: nil).get()
-    let markdownText = try ReleaseNotesMarkup.attributedString(from: markdown, baseURL: nil).get()
-    XCTAssertEqual(htmlText.string, markdownText.string)
     XCTAssertEqual(
-      htmlText.runs.first(where: { $0.text == "editor" })?.link,
-      URL(string: "https://example.com/issues/1"))
-    XCTAssertTrue(
-      htmlText.runs.first(where: { $0.text == "code_names" })?.style?.monospaced == true)
-    let paragraph = try XCTUnwrap(
-      htmlText.runs.first(where: { $0.text.contains("Keep") })?.style?.paragraph)
-    XCTAssertGreaterThan(paragraph.firstLineHeadIndent, 0)
-    XCTAssertGreaterThan(paragraph.headIndent, paragraph.firstLineHeadIndent)
-  }
-
-  func testHTMLInlineWrappersPreserveBreaksWithoutAddingMarkupOrSpaces() throws {
-    let html = """
-      <h2>Fixed <strong>rendering</strong>.</h2>
-      <p><span>Fixed File</span><span>System.</span><b><br /></b><span>Fixed FileAPI.</span></p>
-      <p>Fixed rendering.<strong></strong><em><br /></em><i></i>Kept line breaks.</p>
-      """
-    let content = try ReleaseNotesMarkup.attributedString(from: html, baseURL: nil).get()
+      ReleaseNotesMarkup.relevantText(
+        from: source, version: "4.7.0.0", allowFirstSectionFallback: false,
+        preferredSuffix: "macOS"),
+      "4.7 macOS\nImproved the Mac editor.")
     XCTAssertEqual(
-      content.string.trimmingCharacters(in: .newlines),
-      "Fixed rendering.\nFixed FileSystem.\nFixed FileAPI.\nFixed rendering.\nKept line breaks.")
+      ReleaseNotesMarkup.relevantText(
+        from: source, version: "4.7", allowFirstSectionFallback: false),
+      "## 4.7\nGeneric fixes.\n4.7 macOS\nImproved the Mac editor.")
+    XCTAssertNil(
+      ReleaseNotesMarkup.relevantText(
+        from: source, version: "4.70", allowFirstSectionFallback: false))
+    XCTAssertTrue(ReleaseNotesMarkup.looksLikeDateReleaseBoundary("  ### ٢٠٢٤-٠٦-٢٩"))
+    XCTAssertTrue(ReleaseNotesMarkup.looksLikeVersionBoundary("## 版本 ١.٢"))
   }
 
   func testReleaseSelectionIgnoresNavigationAndPreservesReleaseDate() throws {
@@ -405,6 +393,59 @@ final class ReleaseNotesMarkupTest: XCTestCase {
         pageURL: URL(string: "https://www.omnigroup.com/releasenotes/omniplan")!))
     XCTAssertTrue(selected.contains("Mac document"))
     XCTAssertFalse(selected.contains("Vision Pro"))
+  }
+
+  func testArticleSelectionSkipsCommentsSelfClosingTagsAndHeaderlessOlderVersions() {
+    let expected =
+      #"<article title="a > b"><h2><strong>1.2.3</strong></h2><p>Fixed a crash when starting the app.</p></article>"#
+    let html = """
+      <!-- <article><h2>1.2.3</h2><p>Wrong hidden release.</p></article> -->
+      <article/><article-info>Side note</article-info>
+      <article><p>1.2.2</p><p>Fixed the old installer.</p></article>
+      \(expected)<article><h2>1.2.3</h2><p>Unrelated notes.</p></article>
+      """
+    XCTAssertEqual(
+      ReleaseNotesMarkup.releaseContentHTML(
+        fromHTML: html, version: "1.2.3", pageURL: URL(string: "https://example.invalid/releases")!),
+      expected)
+  }
+
+  func testMobileOnlyObsidianArticleIsNotADesktopRelease() {
+    let html = "<article><h2>1.12.7 Mobile</h2><p>Fixed scrolling in the phone app.</p></article>"
+    XCTAssertNil(
+      ReleaseNotesMarkup.releaseContentHTML(
+        fromHTML: html, version: "1.12.7", pageURL: URL(string: "https://obsidian.md/changelog/")!))
+  }
+
+  func testArticleSelectionUsesVisibleHeadingsAndActualPlatformClasses() {
+    let pageURL = URL(string: "https://example.org/releases")!
+    let expected =
+      #"<article data-class="ios" class="mac app"><h2>Version 2.3</h2><p>Fixed pinch gestures on Mac.</p></article>"#
+    for rejected in [
+      #"<article><script>const preview = "<h2>2.3</h2>"</script><h2>2.1</h2><p>Fixed opening an older file.</p></article>"#,
+      #"<article><!-- <h2>2.3</h2> --><h3>Release 2.2</h3><p>Fixed exports from the editor.</p></article>"#,
+      #"<article title="<h2>2.3</h2>"><h1>Version 2.0</h1><p>Improved search performance.</p></article>"#,
+      #"<article CLASS=iOS><h2>2.3</h2><p>Fixed gestures on the phone.</p></article>"#,
+      #"<article class="app-Android"><h2>2.3</h2><p>Fixed a crash on Android.</p></article>"#,
+    ] {
+      XCTAssertEqual(
+        ReleaseNotesMarkup.releaseContentHTML(
+          fromHTML: rejected + expected, version: "2.3", pageURL: pageURL), expected, rejected)
+    }
+  }
+
+  func testArticlePrefilterKeepsEncodedDigitsAndAlternativeVersions() {
+    for version in ["1.2.0", "1.2"] {
+      for heading in ["1.&#50;", "v1.2"] {
+        let article =
+          "<article><h2>\(heading)</h2><p>Fixed an opening crash in the editor.</p></article>"
+        let page = "<article><h2>1.20</h2><p>Unrelated release.</p></article>" + article
+        XCTAssertEqual(
+          ReleaseNotesMarkup.releaseContentHTML(
+            fromHTML: page, version: version, pageURL: URL(string: "https://example.invalid/")!),
+          article)
+      }
+    }
   }
 
   func testFallbackDoesNotFollowPullRequestsOrDownloads() {
@@ -1259,9 +1300,10 @@ final class ReleaseNotesMarkupTest: XCTestCase {
       """
 
     let text = try XCTUnwrap(
-      ZedReleaseNotesExtractor.zedReleaseText(
+      ReleaseNotesMarkup.relevantChangelogText(
         fromHTML: html, version: "1.4.4",
-        pageURL: URL(string: "https://zed.dev/releases/stable/1.4.4")!))
+        pageURL: URL(string: "https://zed.dev/releases/stable/1.4.4")!,
+        allowFirstSectionFallback: false))
 
     XCTAssertTrue(text.contains("invalid_request_body"))
     XCTAssertFalse(text.contains(#"\r"#))
@@ -1283,9 +1325,10 @@ final class ReleaseNotesMarkupTest: XCTestCase {
       """
 
     let text = try XCTUnwrap(
-      ZedReleaseNotesExtractor.zedReleaseText(
+      ReleaseNotesMarkup.relevantChangelogText(
         fromHTML: html, version: "1.6.3",
-        pageURL: URL(string: "https://zed.dev/releases/stable/1.6.3")!))
+        pageURL: URL(string: "https://zed.dev/releases/stable/1.6.3")!,
+        allowFirstSectionFallback: false))
 
     XCTAssertTrue(text.hasPrefix("This week's release"))
     XCTAssertTrue(text.contains("Agent: Added a way to share skills"))

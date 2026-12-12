@@ -8,14 +8,9 @@
 //  Licensed under GPL-3.0; see LICENSE.md.
 
 import CryptoKit
+import Darwin
 import Foundation
 import OSLog
-
-enum ReleaseNotesStableDigest {
-  static func hex(of data: Data) -> String {
-    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-  }
-}
 
 struct ReleaseNotesPersistentPayload: Codable, Sendable {
   let richTextData: Data
@@ -41,6 +36,13 @@ actor ReleaseNotesPersistentCache {
   private let lifetime: TimeInterval
   private let maximumEntryCount: Int
   private let maximumStoredBytes: Int
+  private struct File {
+    let name: String
+    let size: Int
+  }
+  private var indexedDirectory: FileSystemItemSignature?
+  private var oldestFirst: [File] = []
+  private var storedBytes = 0
 
   init(
     directoryURL: URL? = nil,
@@ -62,12 +64,13 @@ actor ReleaseNotesPersistentCache {
 
   func payload(forKey key: String) -> ReleaseNotesPersistentPayload? {
     let fileURL = fileURL(forKey: key)
-    guard let data = try? Data(contentsOf: fileURL),
+    guard let data = BoundedFile.read(fileURL, maximumSize: maximumStoredBytes) else { return nil }
+    guard
       let payload = try? PropertyListDecoder().decode(
         ReleaseNotesPersistentPayload.self, from: data),
-      Date().timeIntervalSince(payload.storedAt) < lifetime
+      lifetime > 0, (0..<lifetime).contains(Date().timeIntervalSince(payload.storedAt))
     else {
-      try? FileManager.default.removeItem(at: fileURL)
+      if unlink(fileURL.path) == 0 { indexedDirectory = nil }
       return nil
     }
     return payload
@@ -77,10 +80,19 @@ actor ReleaseNotesPersistentCache {
     do {
       let data = try PropertyListEncoder().encode(payload)
       guard data.count <= maximumStoredBytes else { return }
-      try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-      try data.write(to: fileURL(forKey: key), options: .atomic)
+      try indexExistingFilesIfNeeded()
+      let url = fileURL(forKey: key)
+      try data.write(to: url, options: .atomic)
+      let name = url.lastPathComponent
+      if let existing = oldestFirst.firstIndex(where: { $0.name == name }) {
+        storedBytes -= oldestFirst.remove(at: existing).size
+      }
+      oldestFirst.append(File(name: name, size: data.count))
+      storedBytes += data.count
       trimToLimits()
+      indexedDirectory = FileSystemItemSignature(url: directoryURL)
     } catch {
+      indexedDirectory = nil
       releaseNotesLogger.debug(
         "Unable to persist rendered release notes: \(error.localizedDescription, privacy: .public)")
     }
@@ -112,40 +124,52 @@ actor ReleaseNotesPersistentCache {
   }
 
   private func fileURL(forKey key: String) -> URL {
-    directoryURL.appendingPathComponent(ReleaseNotesStableDigest.hex(of: Data(key.utf8)) + ".plist")
+    directoryURL.appending(
+      component: SHA256Hex.digest(of: key) + ".plist", directoryHint: .notDirectory)
+  }
+
+  /// Atomic writes change the directory signature. Rebuild the bounded
+  /// index once on startup or after an external write, deletion or replacement.
+  private func indexExistingFilesIfNeeded() throws {
+    if let indexedDirectory, indexedDirectory == FileSystemItemSignature(url: directoryURL) {
+      return
+    }
+    try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+    let keys: Set<URLResourceKey> = [
+      .contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey,
+    ]
+    let urls = try FileManager.default.contentsOfDirectory(
+      at: directoryURL, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+    let files = urls.compactMap { url -> (date: Date, file: File)? in
+      let name = url.lastPathComponent
+      let digestLength = SHA256.Digest.byteCount * 2
+      guard name.utf8.count == digestLength + ".plist".utf8.count, name.hasSuffix(".plist"),
+        name.prefix(digestLength).allSatisfy(\.isHexDigit),
+        let values = try? url.resourceValues(forKeys: keys),
+        values.isRegularFile == true, values.isSymbolicLink != true,
+        let size = values.fileSize
+      else { return nil }
+      return (values.contentModificationDate ?? .distantPast, File(name: name, size: size))
+    }
+    oldestFirst = files.sorted { $0.date < $1.date }.map(\.file)
+    storedBytes = oldestFirst.reduce(0) { $0 + $1.size }
   }
 
   private func trimToLimits() {
-    let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
-    guard
-      let urls = try? FileManager.default.contentsOfDirectory(
-        at: directoryURL,
-        includingPropertiesForKeys: Array(keys),
-        options: [.skipsHiddenFiles]
-      )
-    else { return }
-
-    let files = urls.map { url in
-      let values = try? url.resourceValues(forKeys: keys)
-      return (
-        url: url, date: values?.contentModificationDate ?? .distantPast,
-        size: values?.fileSize ?? 0
-      )
-    }
-    var remainingCount = files.count
-    var totalBytes = files.reduce(0) { $0 + $1.size }
-    guard remainingCount > maximumEntryCount || totalBytes > maximumStoredBytes else { return }
-    for file in files.sorted(by: { $0.date < $1.date }) {
-      guard remainingCount > maximumEntryCount || totalBytes > maximumStoredBytes else { break }
-      do {
-        try FileManager.default.removeItem(at: file.url)
-        remainingCount -= 1
-        totalBytes -= file.size
-      } catch {
-        // A failed deletion still occupies space. Try the next oldest file.
-        releaseNotesLogger.debug(
-          "Unable to evict cached release notes: \(error.localizedDescription, privacy: .public)")
+    var count = oldestFirst.count
+    guard count > maximumEntryCount || storedBytes > maximumStoredBytes else { return }
+    oldestFirst.removeAll { file in
+      guard count > maximumEntryCount || storedBytes > maximumStoredBytes else { return false }
+      let url = directoryURL.appending(component: file.name, directoryHint: .notDirectory)
+      // Never recursively remove a directory that replaced a cache entry.
+      guard unlink(url.path) == 0 || errno == ENOENT else {
+        // A locked file still occupies space. Try the next oldest entry.
+        releaseNotesLogger.debug("Unable to evict cached release notes")
+        return false
       }
+      count -= 1
+      storedBytes -= file.size
+      return true
     }
   }
 }

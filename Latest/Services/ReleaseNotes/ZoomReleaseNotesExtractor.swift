@@ -4,8 +4,8 @@
 import Foundation
 
 enum ZoomReleaseNotesExtractor {
-  static func zoomReleaseText(fromHTML html: String, version: String?, pageURL: URL) -> String? {
-    guard pageURL.host?.localizedCaseInsensitiveContains("zoom.com") == true,
+  static func zoomReleaseText(fromHTML html: String, version: String?) -> String? {
+    guard
       let text = ReleaseNotesMarkup.plainText(
         fromHTML: Self.zoomTableAwareHTML(Self.zoomArticleBodyHTML(fromHTML: html) ?? html))
     else {

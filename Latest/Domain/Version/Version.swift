@@ -18,30 +18,24 @@ struct Version: Hashable, Sendable {
   /// The build number itself
   let buildNumber: String?
 
-  private let versionNumberComponents: [Segment]?
-  private let buildNumberComponents: [Segment]?
-  private let versionNumberSingleNumber: Int?
-  private let buildNumberSingleNumber: Int?
-  private let hasParsedContent: Bool
+  private let version: Field?
+  private let build: Field?
+  let isEmpty: Bool
 
   init(versionNumber: String?, buildNumber: String?) {
     self.versionNumber = versionNumber
     self.buildNumber = buildNumber
-
-    let versionNumberComponents = versionNumber?.components(ignoringVersionPrefix: true)
-    let buildNumberComponents = buildNumber?.components()
-    self.versionNumberComponents = versionNumberComponents
-    self.buildNumberComponents = buildNumberComponents
-    self.versionNumberSingleNumber = Self.singleNumber(in: versionNumberComponents)
-    self.buildNumberSingleNumber = Self.singleNumber(in: buildNumberComponents)
-    self.hasParsedContent =
-      Self.hasParsedContent(in: versionNumberComponents)
-      || Self.hasParsedContent(in: buildNumberComponents)
-  }
-
-  /// Flag whether both version number and build number are unavailable
-  var isEmpty: Bool {
-    !hasParsedContent
+    version = versionNumber.map { Field($0, ignoringVersionPrefix: true) }
+    // Only display versions ignore the leading v. Other matching fields can
+    // share their parsed storage, even when they contain vendor qualifiers.
+    if buildNumber == versionNumber, buildNumber?.utf8.first != UInt8(ascii: "v"),
+      buildNumber?.utf8.first != UInt8(ascii: "V")
+    {
+      build = version
+    } else {
+      build = buildNumber.map { Field($0) }
+    }
+    isEmpty = version?.hasContent != true && build?.hasContent != true
   }
 
   // MARK: - Identity
@@ -72,152 +66,113 @@ struct Version: Hashable, Sendable {
   /// Uses this value's build-number fallback rules. The comparison is directional;
   /// it does not define identity or a total order suitable for sorting.
   func comparisonForUpdate(to other: Version) -> UpdateComparison {
-    Self.compare(self, other)
+    if isEmpty && other.isEmpty { return .samePrecedence }
+    if let build, let otherBuild = other.build, buildNumber != versionNumber {
+      return build.compare(to: otherBuild)
+    }
+    guard let version, let otherVersion = other.version else { return .unavailable }
+    return version.compare(to: otherVersion)
   }
 
-  /// Performs the actual check. This version checker is adopted by the Sparkle Framework and slightly adapted.
-  private static func compare(_ lhs: Version, _ rhs: Version) -> UpdateComparison {
-    if lhs.isEmpty && rhs.isEmpty {
+  /// Keep an integer build inline. A compound field stores a single sequence
+  /// of numbers, qualifiers and their original separators for sanitization.
+  fileprivate enum Field: Sendable {
+    case integer(Int)
+    case compound([Part])
+
+    init(_ value: String, ignoringVersionPrefix: Bool = false) {
+      if let number = Int(value) {
+        self = .integer(number)
+      } else {
+        self = .compound(value.versionParts(ignoringVersionPrefix: ignoringVersionPrefix))
+      }
+    }
+
+    var hasContent: Bool {
+      switch self {
+      case .integer: true
+      case .compound(let parts): parts.contains { !$0.isSeparator }
+      }
+    }
+
+    var parts: [Part] {
+      switch self {
+      case .integer(let value): [.number(value)]
+      case .compound(let parts): parts
+      }
+    }
+
+    func compare(to other: Self) -> UpdateComparison {
+      if case .integer(let lhs) = self, case .integer(let rhs) = other {
+        return lhs == rhs ? .samePrecedence : (lhs < rhs ? .older : .newer)
+      }
+      return Self.compare(parts, other.parts)
+    }
+
+    private static func compare(_ lhs: [Part], _ rhs: [Part]) -> UpdateComparison {
+      var i = 0
+      var j = 0
+      while i < lhs.count && j < rhs.count {
+        switch (lhs[i], rhs[j]) {
+        case (.separator, .separator): break
+        // Hold the shorter field at its separator until the other side
+        // finishes this component. Trailing zeroes have no precedence.
+        case (.separator, let extra):
+          if let order = extra.extraPrecedence(onLeft: false) { return order }
+          j += 1
+          continue
+        case (let extra, .separator):
+          if let order = extra.extraPrecedence(onLeft: true) { return order }
+          i += 1
+          continue
+        case (.number(let left), .number(let right)):
+          if left != right { return left < right ? .older : .newer }
+        case (.text(let left), .text(let right)):
+          switch left.compare(right) {
+          case .orderedAscending: return .older
+          case .orderedDescending: return .newer
+          case .orderedSame: break
+          }
+        case (.text, .number): return .older
+        case (.number, .text): return .newer
+        }
+        i += 1
+        j += 1
+      }
+      for part in lhs[i...] {
+        if let order = part.extraPrecedence(onLeft: true) { return order }
+      }
+      for part in rhs[j...] {
+        if let order = part.extraPrecedence(onLeft: false) { return order }
+      }
       return .samePrecedence
     }
-
-    var c1: [Segment]?
-    var c2: [Segment]?
-    var singleNumber1: Int?
-    var singleNumber2: Int?
-
-    // Only allow build number checks if build- and version number actually differ
-    let allowBuildNumberCheck = lhs.buildNumber != lhs.versionNumber
-    if allowBuildNumberCheck, lhs.buildNumber != nil, rhs.buildNumber != nil {
-      c1 = lhs.buildNumberComponents
-      c2 = rhs.buildNumberComponents
-      singleNumber1 = lhs.buildNumberSingleNumber
-      singleNumber2 = rhs.buildNumberSingleNumber
-    } else {
-      c1 = lhs.versionNumberComponents
-      c2 = rhs.versionNumberComponents
-      singleNumber1 = lhs.versionNumberSingleNumber
-      singleNumber2 = rhs.versionNumberSingleNumber
-    }
-
-    guard let c1, let c2 else {
-      return .unavailable
-    }
-
-    if let singleNumber1, let singleNumber2 {
-      if singleNumber1 > singleNumber2 {
-        return .newer
-      } else if singleNumber2 > singleNumber1 {
-        return .older
-      }
-
-      return .samePrecedence
-    }
-
-    let count1 = c1.count
-    let count2 = c2.count
-    for i in 0..<min(count1, count2) {
-      guard case .component(let component1) = c1[i], case .component(let component2) = c2[i] else {
-        continue
-      }
-
-      let atomsCount1 = component1.count
-      let atomsCount2 = component2.count
-      for i in 0..<min(atomsCount1, atomsCount2) {
-        let component1 = component1[i]
-        let component2 = component2[i]
-
-        // Compare numbers
-        if case .number(let value1) = component1, case .number(let value2) = component2 {
-          if value1 > value2 {
-            return .newer  // Think "1.3" vs "1.2"
-          } else if value2 > value1 {
-            return .older  // Think "1.2" vs "1.3"
-          }
-        }
-
-        // Compare letters
-        else if case .string(let value1) = component1, case .string(let value2) = component2 {
-          switch value1.compare(value2) {
-          case .orderedAscending:
-            return .older  // Think "1.2A" vs "1.2B"
-          case .orderedDescending:
-            return .newer  // Think "1.2B" vs "1.2A"
-          default: ()
-          }
-        }
-
-        // Not the same type? Now we have to do some validity checking
-        else if case .string(_) = component1 {
-          return .older  // Think "1.2A" vs "1.2.2"
-        }
-
-        else if case .string(_) = component2 {
-          return .newer  // Think "1.2.3" vs "1.2A"
-        }
-
-        // One is a number and the other is a period. The period is invalid
-        else if case .number(_) = component1 {
-          return .older  // Think "1.2.." vs "1.2.0"
-        }
-
-        else if case .number(_) = component2 {
-          return .newer  // Think "1.2.3" vs "1.2.."
-        }
-      }
-      if atomsCount1 != atomsCount2 {
-        let leftIsLonger = atomsCount1 > atomsCount2
-        let extra = (leftIsLonger ? component1 : component2).dropFirst(
-          min(atomsCount1, atomsCount2))
-        let comparison = compareExtraAtoms(extra, leftIsLonger: leftIsLonger)
-        if comparison != .samePrecedence { return comparison }
-      }
-    }
-
-    // The versions are equal up to the point where they both still have parts
-    // Lets check to see if one is larger than the other
-    if count1 != count2 {
-      let l = count1 > count2
-      let longerComponents = (l ? c1 : c2)[(l ? count2 : count1)...]
-      for case .component(let atoms) in longerComponents {
-        let comparison = compareExtraAtoms(atoms, leftIsLonger: l)
-        if comparison != .samePrecedence { return comparison }
-      }
-    }
-
-    return .samePrecedence  // Think "1.2" vs "1.2"
   }
 
-  private static func compareExtraAtoms(
-    _ atoms: some Sequence<Segment.Atom>, leftIsLonger: Bool
-  ) -> UpdateComparison {
-    for atom in atoms {
-      switch atom {
-      case .number(0): continue
-      case .number: return leftIsLonger ? .newer : .older
-      case .string: return leftIsLonger ? .older : .newer
+  fileprivate enum Part: Equatable, Sendable {
+    case number(Int)
+    case text(String)
+    case separator(String)
+
+    var isSeparator: Bool {
+      if case .separator = self { return true }
+      return false
+    }
+
+    var string: String {
+      switch self {
+      case .number(let value): String(value)
+      case .text(let value), .separator(let value): value
       }
     }
-    return .samePrecedence
-  }
 
-  private static func hasParsedContent(in segments: [Segment]?) -> Bool {
-    segments?.contains { segment in
-      guard case .component(let atoms) = segment else { return false }
-      return !atoms.isEmpty
-    } ?? false
-  }
-
-  private static func singleNumber(in segments: [Segment]?) -> Int? {
-    guard let segments, segments.count == 1,
-      case .component(let atoms) = segments[0],
-      atoms.count == 1,
-      case .number(let value) = atoms[0]
-    else {
-      return nil
+    func extraPrecedence(onLeft: Bool) -> UpdateComparison? {
+      switch self {
+      case .number(0), .separator: nil
+      case .number: onLeft ? .newer : .older
+      case .text: onLeft ? .older : .newer
+      }
     }
-
-    return value
   }
 }
 
@@ -227,55 +182,110 @@ extension Version: CustomDebugStringConvertible {
   }
 }
 
-/// An extension helping the version checking
 extension String {
-
-  /**
-   Returns the components of an version number.
-   Components are grouped by Character type, so "12.3" returns [("12", .number), (".", .separator), ("3", .number)]
-   */
-  fileprivate func components(ignoringVersionPrefix: Bool = false) -> [Version.Segment] {
-    let scanner = Scanner(string: self)
+  fileprivate func versionParts(ignoringVersionPrefix: Bool = false) -> [Version.Part] {
+    if isContiguousUTF8,
+      let parts = Self.asciiParts(utf8Span.span, ignoringVersionPrefix: ignoringVersionPrefix)
+    {
+      return parts
+    }
+    let input = normalizingSupplementaryDigits()
+    let scanner = Scanner(string: input)
     // Appcasts often display "v1.2" while bundle metadata contains "1.2".
     // Ignore that numeric prefix for precedence, retaining the stored display.
-    if ignoringVersionPrefix, first == "v" || first == "V", dropFirst().first?.isNumber == true {
-      scanner.currentIndex = index(after: startIndex)
+    if ignoringVersionPrefix, input.first == "v" || input.first == "V",
+      input.dropFirst().first?.isNumber == true
+    {
+      scanner.currentIndex = input.index(after: input.startIndex)
     }
 
-    var components = [Version.Segment]()
-    var currentAtoms = [Version.Segment.Atom]()
-
+    var parts = [Version.Part]()
     while !scanner.isAtEnd {
-      var number: Int = 0
-
-      // Try to scan number
-      if scanner.scanInt(&number) {
-        currentAtoms.append(.number(value: number))
-      }
-
-      // Try to scan separator
-      else if let string = scanner.scanCharacters(from: .separators) {
-        components.append(.component(atoms: currentAtoms))
-        components.append(.separator(character: string as String))
-
-        currentAtoms.removeAll()
-      }
-
-      // Try to scan anything else
-      else if let string = scanner.scanCharacters(from: .letters) {
-        currentAtoms.append(.string(value: string as String))
-      }
-
-      else {
-        fatalError("Unable to parse version string: \(self)")
+      if let number = scanner.scanInt() {
+        parts.append(.number(number))
+      } else if let separator = scanner.scanCharacters(from: .separators) {
+        parts.append(.separator(separator))
+      } else if let text = scanner.scanCharacters(from: .letters) {
+        parts.append(.text(text))
+      } else if let character = scanner.scanCharacter() {
+        parts.append(.text(String(character)))
+      } else {
+        break
       }
     }
+    return parts
+  }
 
-    if !currentAtoms.isEmpty {
-      components.append(.component(atoms: currentAtoms))
+  /// Scanner recognizes BMP decimal digits but can fail to advance over
+  /// supplementary ones. Normalize them only for comparison, including when
+  /// mixed with ASCII digits in a single number.
+  private func normalizingSupplementaryDigits() -> String {
+    guard utf8.contains(where: { $0 >= 0xf0 }) else { return self }
+    var result = ""
+    result.reserveCapacity(utf8.count)
+    for scalar in unicodeScalars {
+      if scalar.value > 0xffff, scalar.properties.numericType == .decimal,
+        let digit = scalar.properties.numericValue
+      {
+        result.unicodeScalars.append(Unicode.Scalar(UInt8(ascii: "0") + UInt8(digit)))
+      } else {
+        result.unicodeScalars.append(scalar)
+      }
+    }
+    return result
+  }
+
+  /// Parse the common ASCII forms without constructing a Scanner. Signs,
+  /// consecutive punctuation, overflow and Unicode keep Foundation's rules.
+  private static func asciiParts(
+    _ bytes: Span<UInt8>, ignoringVersionPrefix: Bool
+  ) -> [Version.Part]? {
+    func digit(_ byte: UInt8) -> Bool { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) }
+    func letter(_ byte: UInt8) -> Bool {
+      (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte)
+        || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte)
     }
 
-    return components
+    var parts = [Version.Part]()
+    // A major.minor.patch version has five tokens.
+    parts.reserveCapacity(Swift.min(5, bytes.count))
+    var index = 0
+    if ignoringVersionPrefix, bytes.count > 1,
+      bytes[0] == UInt8(ascii: "v") || bytes[0] == UInt8(ascii: "V"), digit(bytes[1])
+    {
+      index = 1
+    }
+    while index < bytes.count {
+      let byte = bytes[index]
+      if digit(byte) {
+        var number = 0
+        repeat {
+          let (scaled, overflow) = number.multipliedReportingOverflow(by: 10)
+          let (value, additionOverflow) = scaled.addingReportingOverflow(
+            Int(bytes[index] - UInt8(ascii: "0")))
+          guard !overflow, !additionOverflow else { return nil }
+          number = value
+          index += 1
+        } while index < bytes.count && digit(bytes[index])
+        parts.append(.number(number))
+      } else if letter(byte) {
+        let start = index
+        repeat { index += 1 } while index < bytes.count && letter(bytes[index])
+        guard let text = try? UTF8Span(validating: bytes.extracting(start..<index)) else {
+          return nil
+        }
+        parts.append(.text(String(copying: text)))
+      } else if byte == UInt8(ascii: ".") || byte == UInt8(ascii: "-") {
+        index += 1
+        if index < bytes.count && !letter(bytes[index]) {
+          guard byte == UInt8(ascii: "."), digit(bytes[index]) else { return nil }
+        }
+        parts.append(.separator(byte == UInt8(ascii: ".") ? "." : "-"))
+      } else {
+        return nil
+      }
+    }
+    return parts
   }
 }
 
@@ -290,120 +300,60 @@ extension CharacterSet {
 
 }
 
-// Defining the type of a character
 extension Version {
-  fileprivate enum Segment: Equatable, Sendable {
-
-    enum Atom: Equatable, Sendable {
-      case number(value: Int)  // 0..9
-      case string(value: String)  // Everything else
-
-    }
-
-    case separator(character: String)  // Newlines, punctuation..
-    case component(atoms: [Atom])  // [123, A]
-
-    var plainComponent: String? {
-      guard case .component(let atoms) = self else {
-        return nil
-      }
-
-      return atoms.map { atom in
-        switch atom {
-        case .number(let value):
-          return "\(value)"
-        case .string(let value):
-          return value
-        }
-      }.joined()
-    }
-
-  }
-
-}
-
-extension Array where Element == Version.Segment {
-  func joined() -> String? {
-    let string = self.map { segment in
-      switch segment {
-      case .separator(let character):
-        character
-      case .component(_):
-        segment.plainComponent!
-      }
-    }.joined()
-
-    return string.isEmpty ? nil : string
-  }
-}
-
-// MARK: - Version Sanitization
-
-extension Version {
-
+  /// Vendors sometimes append the local build to a remote display version.
   func sanitize(with appVersion: Version) -> Version {
-    // The last component of the version number is actually the build number. (Can only be detected for equal build numbers. Avoids false positives)
-    // App: 1.2 (40)
-    // Remote: 1.2.40
-    if buildNumber == nil, var components = versionNumberComponents,
-      let lastRemoteComponent = components.last?.plainComponent,
-      lastRemoteComponent == appVersion.buildNumber
+    guard let version, let localBuild = appVersion.buildNumber, !localBuild.isEmpty else {
+      return self
+    }
+    if localBuild == appVersion.versionNumber {
+      // A four-component vendor version can add a revision to the app's
+      // three-component display/build identifier.
+      guard let split = version.splitBuild, split.prefix.count(where: \.isSeparator) == 2,
+        let shortened = split.prefix.normalized, shortened == localBuild
+      else { return self }
+      return Version(versionNumber: shortened, buildNumber: buildNumber)
+    }
+    if versionNumber == localBuild { return Version(versionNumber: nil, buildNumber: localBuild) }
+    guard buildNumber == nil, let split = version.splitBuild, split.build == localBuild else {
+      return self
+    }
+    // A matching suffix alone would hide updates such as 1.2.4 (5) → 1.2.5.
+    // The preceding components must match the whole installed display version.
+    if !split.prefix.isEmpty, let installed = appVersion.version,
+      !split.prefix.elementsEqual(installed.parts)
     {
-      // Remove build number segment from version number and store it separately.
-      let buildNumber = components.removeLast()
-
-      // Remove separator as well.
-      if !components.isEmpty {
-        components.removeLast()
-      }
-
-      return Version(versionNumber: components.joined(), buildNumber: buildNumber.plainComponent)
+      return self
     }
-
-    // The entire version number equals the app versions build number. We assume version number by default, but that may not be the case.
-    if let versionNumber, versionNumber == appVersion.buildNumber {
-      // Switch to build number.
-      return Version(versionNumber: nil, buildNumber: versionNumber)
-    }
-
-    //
-    if appVersion.buildNumber == appVersion.versionNumber, var components = versionNumberComponents,
-      components.last?.plainComponent != nil, components.count == 7
-    {
-      components.removeLast()
-      components.removeLast()
-
-      if components.joined() == appVersion.buildNumber {
-        return Version(versionNumber: components.joined(), buildNumber: buildNumber)
-      }
-    }
-
-    // Nothing changed
-    return self
+    return Version(versionNumber: split.prefix.normalized, buildNumber: localBuild)
   }
-
 }
 
-// MARK: -
+extension Version.Field {
+  fileprivate var splitBuild: (prefix: ArraySlice<Version.Part>, build: String)? {
+    let parts = self.parts
+    guard parts.last?.isSeparator == false else { return nil }
+    if let end = parts.lastIndex(where: \.isSeparator) {
+      return (parts[..<end], parts[(end + 1)...].map(\.string).joined())
+    }
+    return ([], parts.map(\.string).joined())
+  }
+}
+
+extension ArraySlice where Element == Version.Part {
+  fileprivate var normalized: String? {
+    let value = map(\.string).joined()
+    return value.isEmpty ? nil : value
+  }
+}
 
 extension OperatingSystemVersion {
 
   init(string: String) throws {
-    let components = string.components().flatMap({ component in
-      switch component {
-      case .component(let atoms):
-        return atoms.compactMap { atom in
-          switch atom {
-          case .number(let value):
-            return value
-          default:
-            return nil
-          }
-        }
-      default:
-        return []
-      }
-    })
+    let components = string.versionParts().compactMap { part -> Int? in
+      guard case .number(let value) = part else { return nil }
+      return value
+    }
     guard !components.isEmpty else {
       throw OperatingSystemVersionError.parsingError(version: string)
     }

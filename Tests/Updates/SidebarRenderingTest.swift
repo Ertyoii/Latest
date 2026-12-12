@@ -40,13 +40,29 @@ final class SidebarRenderingTest: XCTestCase {
     let identifier = "updates.app.\(installed.identifier)"
     XCTAssertTrue(
       fixture.accessibilityElements().contains { $0.accessibilityIdentifier() == identifier })
-    for version in ["155.0.8059.40", "155.0.8059.41"] {
+    for (index, version) in ["155.0.8059.40", "155.0.8059.41", "155.0.8059.42"].enumerated() {
+      let hidden = index == 2
+      if hidden {
+        model.setSearchQuery("No matching app")
+        try paint()
+        XCTAssertNil(model.selectedApp)
+      }
       let update = App.Update(
         app: installed.bundle, remoteVersion: Version(versionNumber: version, buildNumber: nil),
         minimumOSVersion: nil, source: .appStore, date: installed.updateDate,
         releaseNotes: installed.releaseNotes, updateAction: .builtIn { _ in })
       let refreshed = store.set(.success(update), for: installed.bundle)
       let deadline = ContinuousClock.now + .seconds(2)
+      if hidden {
+        while model.snapshot.app(withIdentifier: installed.identifier) !== refreshed,
+          ContinuousClock.now < deadline
+        {
+          try await Task.sleep(for: .milliseconds(10))
+        }
+        try paint()
+        XCTAssertTrue(model.visibleRows.entries.isEmpty)
+        model.setSearchQuery("")
+      }
       var label: String?
       repeat {
         try await Task.sleep(for: .milliseconds(10))
@@ -58,6 +74,23 @@ final class SidebarRenderingTest: XCTestCase {
       XCTAssertTrue(model.selectedApp === refreshed)
       XCTAssertTrue(
         label?.contains(version) == true, "Shipping sidebar label: \(label ?? "missing")")
+    }
+
+    let rows = model.visibleRows
+    for shouldShow in [true, false, true] {
+      settings.includeAppsWithLimitedSupport = shouldShow
+      settings.includeUnsupportedApps = shouldShow
+      let deadline = ContinuousClock.now + .seconds(2)
+      var visible = false
+      repeat {
+        try await Task.sleep(for: .milliseconds(10))
+        try paint()
+        visible = fixture.accessibilityElements().contains {
+          $0.accessibilityLabel() == installed.localizedSupportStatus
+        }
+      } while visible != shouldShow && ContinuousClock.now < deadline
+      XCTAssertEqual(visible, shouldShow)
+      XCTAssertTrue(model.visibleRows === rows)
     }
   }
 

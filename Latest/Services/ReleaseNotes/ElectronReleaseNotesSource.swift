@@ -18,8 +18,9 @@ enum ElectronReleaseNotesSource {
     let resourcesURL = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
     for name in configurationNames {
       let configurationURL = resourcesURL.appendingPathComponent(name, isDirectory: false)
-      guard let data = try? Data(contentsOf: configurationURL, options: .mappedIfSafe),
-        data.count <= maximumConfigurationSize,
+      guard
+        let data = BoundedFile.read(
+          configurationURL, maximumSize: maximumConfigurationSize, followSymlinks: true),
         let configuration = String(data: data, encoding: .utf8)
       else {
         continue
@@ -48,22 +49,12 @@ enum ElectronReleaseNotesSource {
 
     guard values["provider"]?.lowercased() == "github",
       let owner = values["owner"],
-      let repository = values["repo"],
-      isSafeRepositoryComponent(owner),
-      isSafeRepositoryComponent(repository)
+      let repository = values["repo"]
     else {
       return nil
     }
 
-    return URL(string: "https://api.github.com/repos/\(owner)/\(repository)/releases/latest")
-  }
-
-  private static func isSafeRepositoryComponent(_ component: String) -> Bool {
-    !component.isEmpty
-      && component.allSatisfy { character in
-        character.isLetter || character.isNumber || character == "-" || character == "_"
-          || character == "."
-      }
+    return ReleaseNotesRemote.githubReleaseAPIURL(owner: owner, repository: repository)
   }
 
 }

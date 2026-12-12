@@ -47,7 +47,7 @@ struct AppListSnapshot {
       preparedSections: Self.prepareSections(
         from: apps, settings: settings, checkingGeneration: checkingGeneration),
       appsByIdentifier: Dictionary(
-        apps.map { ($0.identifier, $0) }, uniquingKeysWith: { first, _ in first })
+        apps.lazy.map { ($0.identifier, $0) }, uniquingKeysWith: { first, _ in first })
     )
   }
 
@@ -57,7 +57,8 @@ struct AppListSnapshot {
     settings: any AppListSettingsProviding,
     checkingGeneration: Int?,
     preparedSections: PreparedSections,
-    appsByIdentifier: [App.Bundle.Identifier: App]
+    appsByIdentifier: [App.Bundle.Identifier: App],
+    previous: AppListSnapshot? = nil
   ) {
     self.filterQuery = filterQuery
     self.apps = apps
@@ -65,18 +66,30 @@ struct AppListSnapshot {
     self.checkingGeneration = checkingGeneration
     self.preparedSections = preparedSections
     let sections = Self.generateSections(from: preparedSections, filterQuery: filterQuery)
-    self.sections = sections
-    let entries = Self.generateEntries(from: sections)
-    self.entries = entries
-    self.entryIndexesByAppIdentifier = Self.entryIndexesByAppIdentifier(entries)
     self.appsByIdentifier = appsByIdentifier
+    // Successive keystrokes often leave every visible row in the same place.
+    // Compare object identity so refreshed metadata can never be hidden.
+    if let previous,
+      sections.elementsEqual(
+        previous.sections,
+        by: { left, right in
+          left.section == right.section && left.apps.elementsEqual(right.apps, by: { $0 === $1 })
+        })
+    {
+      rows = previous.rows
+    } else {
+      rows = Rows(sections: sections)
+    }
   }
 
   /// Returns a new snapshot containing an updated filter query.
   func updated(with filterQuery: String?) -> AppListSnapshot {
-    return AppListSnapshot(
-      withApps: self.apps, filterQuery: filterQuery, settings: settings,
-      checkingGeneration: checkingGeneration)
+    AppListSnapshot(
+      apps: apps, filterQuery: filterQuery, settings: settings,
+      checkingGeneration: checkingGeneration,
+      preparedSections: Self.prepareSections(
+        from: apps, settings: settings, checkingGeneration: checkingGeneration),
+      appsByIdentifier: appsByIdentifier, previous: self)
   }
 
   /// Refilters the existing snapshot without recategorizing or resorting unchanged apps.
@@ -87,17 +100,32 @@ struct AppListSnapshot {
       settings: settings,
       checkingGeneration: checkingGeneration,
       preparedSections: preparedSections,
-      appsByIdentifier: appsByIdentifier
+      appsByIdentifier: appsByIdentifier,
+      previous: self
     )
   }
 
-  /// The user-facable, sorted and filtered list of apps and sections. Observers of the data store will be notified, when this list changes.
-  let entries: [Entry]
+  /// An immutable presentation shared by queries that leave the sidebar unchanged.
+  @MainActor
+  final class Rows {
+    let sections: [SectionContent]
+    let entries: [Entry]
+    fileprivate let indexes: [App.Bundle.Identifier: Int]
 
-  /// Section groups used for selection and presentation without reparsing flattened entries.
-  let sections: [SectionContent]
+    fileprivate init(sections: [SectionContent]) {
+      self.sections = sections
+      (entries, indexes) = AppListSnapshot.generateEntries(from: sections)
+    }
 
-  private let entryIndexesByAppIdentifier: [App.Bundle.Identifier: Int]
+    func app(withIdentifier identifier: App.Bundle.Identifier) -> App? {
+      guard let index = indexes[identifier], case .app(let app) = entries[index] else { return nil }
+      return app
+    }
+  }
+
+  let rows: Rows
+  var entries: [Entry] { rows.entries }
+  var sections: [SectionContent] { rows.sections }
 
   private let appsByIdentifier: [App.Bundle.Identifier: App]
 
@@ -174,9 +202,16 @@ struct AppListSnapshot {
   private static func generateSections(
     from preparedSections: PreparedSections, filterQuery: String?
   ) -> [SectionContent] {
-    let availableUpdates = Self.filtered(preparedSections.availableUpdates, with: filterQuery)
-    let installedUpdates = Self.filtered(preparedSections.installedUpdates, with: filterQuery)
-    let ignoredUpdates = Self.filtered(preparedSections.ignoredUpdates, with: filterQuery)
+    let filter = filterQuery.flatMap { $0.isEmpty ? nil : NameFilter(query: $0) }
+    let availableUpdates =
+      filter?.apply(to: preparedSections.availableUpdates)
+      ?? preparedSections.availableUpdates
+    let installedUpdates =
+      filter?.apply(to: preparedSections.installedUpdates)
+      ?? preparedSections.installedUpdates
+    let ignoredUpdates =
+      filter?.apply(to: preparedSections.ignoredUpdates)
+      ?? preparedSections.ignoredUpdates
 
     return [
       SectionContent(
@@ -189,42 +224,100 @@ struct AppListSnapshot {
     ].filter { !$0.apps.isEmpty }
   }
 
-  private static func generateEntries(from sections: [SectionContent]) -> [Entry] {
+  private static func generateEntries(from sections: [SectionContent]) -> (
+    [Entry], [App.Bundle.Identifier: Int]
+  ) {
     let capacity = sections.reduce(sections.count) { $0 + $1.apps.count }
     var entries = [Entry]()
     entries.reserveCapacity(capacity)
+    var indexes = [App.Bundle.Identifier: Int](minimumCapacity: capacity - sections.count)
     for section in sections {
       entries.append(.section(section.section))
-      entries.append(contentsOf: section.apps.map(Entry.app))
+      for app in section.apps {
+        if indexes[app.identifier] == nil { indexes[app.identifier] = entries.count }
+        entries.append(.app(app))
+      }
     }
-    return entries
+    return (entries, indexes)
   }
 
-  private static func filtered(_ apps: [App], with query: String?) -> [App] {
-    guard let query, !query.isEmpty else { return apps }
-    return apps.filter { $0.name.localizedCaseInsensitiveContains(query) }
+  private struct NameFilter {
+    let query: CFString
+    let locale: CFLocale
+    let asciiQuery: String?
+    let requiresUnicodeName: Bool
+    let invalid: Bool
+
+    init(query: String) {
+      let current = Locale.current
+      self.query = query as CFString
+      locale = current as CFLocale
+      // An embedded NUL cannot be part of a filename. Some localized
+      // searches return an invalid UTF-16 range for a trailing NUL.
+      invalid = query.utf8.contains(0)
+      // Turkic locales distinguish dotted and dotless I even in ASCII text.
+      let language = current.language.languageCode?.identifier
+      let ascii = query.utf8.allSatisfy { $0 < 128 }
+      asciiQuery =
+        language != "tr" && language != "az" && ascii ? query.lowercased() : nil
+      // Case folding can map ß to ss, but never an ideograph to ASCII.
+      requiresUnicodeName = !ascii && query.unicodeScalars.contains { $0.properties.isIdeographic }
+    }
+
+    func apply(to apps: [App]) -> [App] {
+      guard !invalid, !apps.isEmpty else { return [] }
+      guard var asciiQuery else {
+        return matching(apps) {
+          !(requiresUnicodeName && $0.bundle.nameIsASCII) && localizedMatch($0.name)
+        }
+      }
+      return asciiQuery.withUTF8 { needle in
+        matching(apps) { app in
+          guard app.bundle.nameIsASCII else { return localizedMatch(app.name) }
+          var name = app.bundle.lowercasedName
+          return name.withUTF8 { $0.containsBytes(needle) }
+        }
+      }
+    }
+
+    // Share the locale and query across rows and ask only for a Boolean.
+    // Nonliteral matching preserves composed and decomposed spellings.
+    private func localizedMatch(_ name: String) -> Bool {
+      let string = name as CFString
+      return CFStringFindWithOptionsAndLocale(
+        string, query, CFRange(location: 0, length: CFStringGetLength(string)),
+        [.compareCaseInsensitive, .compareNonliteral], locale, nil)
+    }
+
+    /// Share the original array until the first exclusion.
+    private func matching(_ apps: [App], where matches: (App) -> Bool) -> [App] {
+      guard let firstMiss = apps.firstIndex(where: { !matches($0) }) else { return apps }
+      var result = Array(apps[..<firstMiss])
+      for app in apps[(firstMiss + 1)...] where matches(app) { result.append(app) }
+      return result
+    }
   }
 
   private static func sort(
     _ apps: inout [App], by sortOrder: AppListSettings.SortOptions, usingInstalledDate: Bool = false
   ) {
-    apps = apps.map {
-      (
-        app: $0, date: usingInstalledDate ? $0.bundle.modificationDate : $0.updateDate,
-        name: $0.name.lowercased(),
-        path: $0.identifier.absoluteString
-      )
-    }.sorted { lhs, rhs in
-      if sortOrder == .updateDate, lhs.date != rhs.date { return lhs.date > rhs.date }
-      if lhs.name != rhs.name { return lhs.name < rhs.name }
-      return lhs.path < rhs.path
-    }.map(\.app)
+    apps.sort { lhs, rhs in
+      if sortOrder == .updateDate {
+        let leftDate = usingInstalledDate ? lhs.bundle.modificationDate : lhs.updateDate
+        let rightDate = usingInstalledDate ? rhs.bundle.modificationDate : rhs.updateDate
+        if leftDate != rightDate { return leftDate > rightDate }
+      }
+      let leftName = lhs.bundle.lowercasedName
+      let rightName = rhs.bundle.lowercasedName
+      if leftName != rightName { return leftName < rightName }
+      return lhs.identifier.absoluteString < rhs.identifier.absoluteString
+    }
   }
 
   // MARK: - Accessors
 
   func firstIndex(of app: App) -> Int? {
-    entryIndexesByAppIdentifier[app.identifier]
+    rows.indexes[app.identifier]
   }
 
   func app(withIdentifier identifier: App.Bundle.Identifier?) -> App? {
@@ -250,15 +343,6 @@ struct AppListSnapshot {
     let title = NSLocalizedString(
       "IgnoredAppsSection", comment: "Table Section Header for ignored apps")
     return Section(title: title, numberOfApps: numberOfApps)
-  }
-
-  private static func entryIndexesByAppIdentifier(_ entries: [Entry]) -> [App.Bundle.Identifier:
-    Int]
-  {
-    entries.enumerated().reduce(into: [App.Bundle.Identifier: Int]()) { indexes, element in
-      guard case .app(let app) = element.element else { return }
-      indexes[app.identifier] = indexes[app.identifier] ?? element.offset
-    }
   }
 
 }

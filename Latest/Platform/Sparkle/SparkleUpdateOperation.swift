@@ -57,8 +57,7 @@ final class SparkleUpdateOperation: UpdateOperation, @unchecked Sendable {
     self.finish()
   }
 
-  override func finish() {
-    super.finish()
+  override func didFinish() {
     Task { @MainActor in
       self.cancelProgressNotification()
       let cancellation = self.cancellationCallback
@@ -101,7 +100,18 @@ extension SparkleUpdateOperation: SPUUserDriver {
     with appcastItem: SUAppcastItem, state: SPUUserUpdateState,
     reply: @escaping (SPUUserUpdateChoice) -> Void
   ) {
-    reply(self.isCancelled ? .dismiss : .install)
+    guard !isCancelled, !isFinished else {
+      reply(.dismiss)
+      return
+    }
+    // The feed may have changed since the check. Sparkle cannot install an
+    // informational item, even when it also has a file URL.
+    guard !appcastItem.isInformationOnlyUpdate else {
+      finish(with: LatestError.updateInfoUnavailable)
+      reply(.dismiss)
+      return
+    }
+    reply(.install)
   }
 
   func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
@@ -143,7 +153,8 @@ extension SparkleUpdateOperation: SPUUserDriver {
   }
 
   func showDownloadDidReceiveData(ofLength length: UInt64) {
-    self.receivedLength += length
+    let (received, overflow) = receivedLength.addingReportingOverflow(length)
+    receivedLength = overflow ? .max : received
 
     // Expected content length may be wrong, adjust if needed
     self.expectedContentLength = max(self.expectedContentLength, self.receivedLength)
@@ -162,7 +173,7 @@ extension SparkleUpdateOperation: SPUUserDriver {
       self.progressState = .downloading(
         loadedSize: Int64(clamping: self.receivedLength),
         totalSize: Int64(clamping: self.expectedContentLength),
-        cancellable: !self.isCommitting)
+        cancellable: !self.hasBegunCommit)
     }
   }
 
@@ -231,6 +242,12 @@ extension SparkleUpdateOperation: SPUUserDriver {
 }
 
 extension SparkleUpdateOperation: SPUUpdaterDelegate {
+  // The detail pane requests notes on selection and owns their cache.
+  func updater(_ updater: SPUUpdater, shouldDownloadReleaseNotesForUpdate update: SUAppcastItem)
+    -> Bool
+  {
+    false
+  }
 
   func feedURLString(for updater: SPUUpdater) -> String? {
     // We can try to supply a valid feed as addition to Sparkle's own methods.

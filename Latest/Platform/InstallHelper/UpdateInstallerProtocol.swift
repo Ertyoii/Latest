@@ -13,6 +13,8 @@ import Security
 @objc protocol UpdateInstallerProtocol {
   /// A harmless round trip proves that the running, authenticated daemon is
   /// the binary bundled with this app and supports the current protocol.
+  // Invoked by UpdateInstallHelper through the app-side XPC proxy.
+  // swiftlint:disable:next unused_declaration
   func checkAvailability(reply: @escaping (Data?, Bool, Error?) -> Void)
 
   // Invoked through the XPC proxy across the app/helper module boundary.
@@ -23,8 +25,9 @@ import Security
 }
 
 enum UpdateInstallerIdentity {
-  // Separate the fork's launchd registration from the legacy shared identity.
-  // Keep the authenticated XPC endpoint and signing identity compatible.
+  // UpdateInstallHelper uses this registration name on the app side only.
+  // The shared XPC endpoint and signing identity must stay compatible.
+  // swiftlint:disable:next unused_declaration
   static let daemon = "com.max-langer.Latest.dev.UpdateInstaller"
   static let service = "com.max-langer.latest.UpdateInstaller"
   static let appRequirement = requirement(for: "com.max-langer.Latest.dev")

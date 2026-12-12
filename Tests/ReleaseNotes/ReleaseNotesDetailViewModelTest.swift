@@ -48,7 +48,7 @@ final class ReleaseNotesDetailViewModelTest: XCTestCase {
     // selection events will occur after this point.
     try await Task.sleep(for: .milliseconds(100))
     XCTAssertEqual(provider.requests.count, 1)
-    let snapshotRevision = list.snapshotRevision
+    let visibleRows = list.visibleRows
     let catalogURL = try XCTUnwrap(
       Bundle.main.url(forResource: "ReleaseNotesSources", withExtension: "json"))
     let client = SignedReleaseNotesCatalogClient(
@@ -66,7 +66,7 @@ final class ReleaseNotesDetailViewModelTest: XCTestCase {
     guard provider.requests.count == 2 else { return }
     XCTAssertTrue(list.selectedApp === app)
     XCTAssertTrue(provider.requests[1].app === app)
-    XCTAssertEqual(list.snapshotRevision, snapshotRevision)
+    XCTAssertTrue(list.visibleRows === visibleRows)
     provider.completeRequest(
       at: 1, with: .success(ReleaseNotesContent(string: "Updated catalog notes")))
     guard case .text(let content) = detail.contentState else {
@@ -74,6 +74,28 @@ final class ReleaseNotesDetailViewModelTest: XCTestCase {
     }
     XCTAssertEqual(content.string, "Updated catalog notes")
     _ = host  // Retain the subscribed production view for the entire refresh.
+  }
+
+  @MainActor
+  func testConfirmingTheKeyboardSelectionLoadsNotesImmediatelyOnce() async throws {
+    let provider = ReleaseNotesProviderProbe()
+    let detail = ReleaseNotesDetailViewModel(releaseNotesProvider: provider)
+    let app = makeTestApp(name: "Confirmed", version: "1", remoteVersion: "2")
+    let settings = try isolatedAppListSettings(for: self)
+    let list = UpdatesListViewModel(
+      snapshot: AppListSnapshot(withApps: [app], filterQuery: nil, settings: settings),
+      settings: settings, appProvider: AppDataStore(), workspace: StubApplicationWorkspace())
+
+    list.select(app, isKeyboardSelection: true)
+    detail.display(list.selectedApp, waitForSelectionToSettle: list.isKeyboardSelection)
+    XCTAssertTrue(provider.requests.isEmpty)
+    list.select(app)
+    XCTAssertFalse(list.isKeyboardSelection)
+    detail.display(list.selectedApp, waitForSelectionToSettle: list.isKeyboardSelection)
+    XCTAssertEqual(
+      provider.requests.count, 1, "A click confirms the current keyboard selection immediately")
+    try await Task.sleep(for: .milliseconds(250))
+    XCTAssertEqual(provider.requests.count, 1)
   }
 
   @MainActor
@@ -116,6 +138,7 @@ final class ReleaseNotesDetailViewModelTest: XCTestCase {
     let second = makeTestApp(name: "Second", version: "3", remoteVersion: "4")
     model.display(first)
     model.display(second, waitForSelectionToSettle: true)
+    XCTAssertEqual(provider.cancellations, 1, "Stop obsolete work before the quiet interval")
     provider.completeRequest(at: 0, with: .success(ReleaseNotesContent(string: "Stale notes")))
     guard case .message(.noSelection) = model.contentState else {
       return XCTFail("A pending keyboard selection must reject the previous request's result")
@@ -224,8 +247,12 @@ final class ReleaseNotesDetailViewModelTest: XCTestCase {
 private final class ReleaseNotesProviderProbe: ReleaseNotesProviding {
   private(set) var requests: [(app: Latest.App, completion: ReleaseNotesProvider.Completion)] = []
 
+  private(set) var cancellations = 0
+  func cancel() { cancellations += 1 }
+
   func releaseNotes(
     for app: Latest.App,
+    cacheKey: ReleaseNotesCacheKey?,
     with completion: @escaping ReleaseNotesProvider.Completion
   ) {
     requests.append((app, completion))

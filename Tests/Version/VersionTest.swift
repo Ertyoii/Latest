@@ -10,6 +10,19 @@ import XCTest
 
 class VersionTest: XCTestCase {
 
+  func testSupplementaryDecimalDigitsPreserveDisplayAndCompareNumerically() {
+    for value in ["v𝟣2.𝟛", "1𝟚.3", "𐒡𐒢.𐒣", "١٢.٣"] {
+      let version = Version(versionNumber: value, buildNumber: nil)
+      XCTAssertEqual(version.versionNumber, value)
+      XCTAssertEqual(
+        version.comparisonForUpdate(to: Version(versionNumber: "12.3", buildNumber: nil)),
+        .samePrecedence, value)
+      XCTAssertEqual(
+        version.comparisonForUpdate(to: Version(versionNumber: "12.4", buildNumber: nil)),
+        .older, value)
+    }
+  }
+
   func testInitialization() {
     // Simple test
     var version = Version(versionNumber: "2.1.5", buildNumber: "215")
@@ -150,6 +163,48 @@ class VersionTest: XCTestCase {
       let remote = Version(versionNumber: fixture.remote, buildNumber: fixture.remoteBuild)
       XCTAssertEqual(
         local.comparisonForUpdate(to: remote), fixture.expected, "\(local) → \(remote)")
+    }
+  }
+
+  func testDottedNumbersAndScannerVersionsSharePrecedenceRules() {
+    func version(_ value: String) -> Version { Version(versionNumber: value, buildNumber: nil) }
+    for number in ["0", "0001.02.003", "101.202.303.0", String(Int.max), "0000000000000042"] {
+      XCTAssertEqual(
+        version(number).comparisonForUpdate(to: version("v" + number)), .samePrecedence)
+      XCTAssertEqual(
+        version(number).comparisonForUpdate(to: version(number + ".0")), .samePrecedence)
+      XCTAssertEqual(version(number).comparisonForUpdate(to: version(number + "beta")), .newer)
+    }
+    XCTAssertEqual(version("999999999999999999999").comparisonForUpdate(to: version("1")), .newer)
+    XCTAssertEqual(version("1..02").comparisonForUpdate(to: version("1.2")), .samePrecedence)
+    let display = Version(versionNumber: "v1", buildNumber: "v1")
+    let local = Version(versionNumber: "1", buildNumber: "2")
+    XCTAssertEqual(local.comparisonForUpdate(to: display), .newer)
+    let remote = version("1.02.003").sanitize(with: Version(versionNumber: "1.2", buildNumber: "3"))
+    XCTAssertEqual(remote.versionNumber, "1.2")
+    XCTAssertEqual(remote.buildNumber, "3")
+  }
+
+  func testVendorQualifiersAndSeparatorsAgreeWithUnicodePrecedence() {
+    let inputs = [
+      "v1.2.3", "V1.2.3-rc1", "1.02.3-beta.10", "1.2.3beta0.4", "1.2.3beta.4",
+      "1.2.3-beta.2", "1..2.3", "1.2.3.0", "1.2.3.0rc", "1.2.3.0.1", "1.2.3-20", "1",
+    ]
+    let ascii = inputs.map { Version(versionNumber: $0, buildNumber: nil) }
+    let unicode = inputs.map { input in
+      let localized = String(
+        input.map { value -> Character in
+          guard let digit = value.wholeNumberValue else { return value }
+          return Array("٠١٢٣٤٥٦٧٨٩")[digit]
+        })
+      return Version(versionNumber: localized, buildNumber: nil)
+    }
+    for i in inputs.indices {
+      for j in inputs.indices {
+        XCTAssertEqual(
+          ascii[i].comparisonForUpdate(to: ascii[j]),
+          unicode[i].comparisonForUpdate(to: unicode[j]), "\(inputs[i]) to \(inputs[j])")
+      }
     }
   }
 

@@ -12,8 +12,23 @@ import Combine
 import SwiftUI
 import WebKit
 
-/// SwiftUI owns the page lifetime; WebKit retains native text selection and scrolling.
+/// Defer WebKit until the first document. Subsequent loading and message
+/// states keep the page alive to preserve text selection and scroll position.
 struct ReleaseNotesWebView: View {
+  let text: ReleaseNotesContent?
+  @State private var hasMountedPage = false
+
+  var body: some View {
+    if text != nil || hasMountedPage {
+      ReleaseNotesRenderer(text: text)
+        .onAppear { hasMountedPage = true }
+    } else {
+      Color.clear
+    }
+  }
+}
+
+private struct ReleaseNotesRenderer: View {
   let text: ReleaseNotesContent?
   @StateObject private var renderer = ReleaseNotesPage()
   @FocusState private var focus: SidebarFocus?
@@ -65,7 +80,7 @@ private struct ReleaseNotesNavigationDecider: WebPage.NavigationDeciding {
     for action: WebPage.NavigationAction, preferences: inout WebPage.NavigationPreferences
   ) async -> WKNavigationActionPolicy {
     if action.navigationType == .linkActivated,
-      let url = ReleaseNotesWebDocument.externalURL(action.request.url)
+      let url = ReleaseNotesContent.externalURL(action.request.url)
     {
       MacApplicationWorkspace.shared.open(url)
     }
@@ -78,20 +93,29 @@ private struct ReleaseNotesNavigationDecider: WebPage.NavigationDeciding {
 /// network resources enter the display web view.
 enum ReleaseNotesWebDocument {
   static func html(for text: ReleaseNotesContent) -> String {
-    var body = ""
-    body.reserveCapacity(text.length)
+    var body = [UInt8]()
+    body.reserveCapacity(text.string.utf8.count + text.runs.count * 16)
     for segment in text.runs {
-      var run = escape(segment.text, normalizingTabs: true)
+      let link = ReleaseNotesContent.externalURL(segment.link)
+      if let link {
+        body.append(contentsOf: "<a href=\"".utf8)
+        appendEscaped(link.absoluteString, to: &body)
+        body.append(contentsOf: "\">".utf8)
+      }
       if let style = segment.style {
-        if style.bold { run = "<strong>" + run + "</strong>" }
-        if style.italic { run = "<em>" + run + "</em>" }
-        if style.monospaced { run = "<code>" + run + "</code>" }
-        if style.strikethrough { run = "<s>" + run + "</s>" }
+        if style.strikethrough { body.append(contentsOf: "<s>".utf8) }
+        if style.monospaced { body.append(contentsOf: "<code>".utf8) }
+        if style.italic { body.append(contentsOf: "<em>".utf8) }
+        if style.bold { body.append(contentsOf: "<strong>".utf8) }
       }
-      if let url = externalURL(segment.link) {
-        run = "<a href=\"" + escape(url.absoluteString) + "\">" + run + "</a>"
+      appendEscaped(segment.text, to: &body, normalizingTabs: true)
+      if let style = segment.style {
+        if style.bold { body.append(contentsOf: "</strong>".utf8) }
+        if style.italic { body.append(contentsOf: "</em>".utf8) }
+        if style.monospaced { body.append(contentsOf: "</code>".utf8) }
+        if style.strikethrough { body.append(contentsOf: "</s>".utf8) }
       }
-      body += run
+      if link != nil { body.append(contentsOf: "</a>".utf8) }
     }
     return """
       <!doctype html><html><head><meta charset="utf-8">
@@ -105,37 +129,31 @@ enum ReleaseNotesWebDocument {
       main { white-space: pre-wrap; }
       a { color: -apple-system-blue; }
       code { font-family: ui-monospace, monospace; font-size: 12px; }
-      </style></head><body><main aria-label="Release Notes">\(body)</main></body></html>
+      </style></head><body><main aria-label="Release Notes">\(String(decoding: body, as: UTF8.self))</main></body></html>
       """
   }
 
-  static func externalURL(_ value: Any?) -> URL? {
-    let url: URL?
-    switch value {
-    case let value as URL: url = value
-    case let value as String: url = URL(string: value)
-    default: return nil
-    }
-    guard let url else { return nil }
-    switch url.scheme?.lowercased() {
-    case "http", "https", "mailto": return url
-    default: return nil
-    }
-  }
-
-  private static func escape(_ string: String, normalizingTabs: Bool = false) -> String {
-    var result = ""
-    result.reserveCapacity(string.utf8.count)
-    for scalar in string.unicodeScalars {
-      switch scalar {
-      case "&": result += "&amp;"
-      case "<": result += "&lt;"
-      case ">": result += "&gt;"
-      case "\"": result += "&quot;"
-      case "\t" where normalizingTabs: result += " "
-      default: result.unicodeScalars.append(scalar)
+  private static func appendEscaped(
+    _ string: String, to result: inout [UInt8], normalizingTabs: Bool = false
+  ) {
+    var source = string
+    source.makeContiguousUTF8()
+    let bytes = source.utf8Span.span
+    var start = 0
+    for index in 0..<bytes.count {
+      let replacement: String
+      switch bytes[index] {
+      case UInt8(ascii: "&"): replacement = "&amp;"
+      case UInt8(ascii: "<"): replacement = "&lt;"
+      case UInt8(ascii: ">"): replacement = "&gt;"
+      case UInt8(ascii: "\""): replacement = "&quot;"
+      case 9 where normalizingTabs: replacement = " "
+      default: continue
       }
+      bytes.extracting(start..<index).withUnsafeBufferPointer { result.append(contentsOf: $0) }
+      result.append(contentsOf: replacement.utf8)
+      start = index + 1
     }
-    return result
+    bytes.extracting(start...).withUnsafeBufferPointer { result.append(contentsOf: $0) }
   }
 }

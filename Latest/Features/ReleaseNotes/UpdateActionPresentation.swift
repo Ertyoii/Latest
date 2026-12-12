@@ -58,7 +58,7 @@ enum UpdateActionPresentation: Equatable {
       return .progress(fraction: fraction, status: status, cancellable: cancellable)
     case .extracting(let progress, let cancellable):
       return .progress(
-        fraction: progress.map { min(max(0.75 + ($0 * 0.25), 0), 1) },
+        fraction: progress.flatMap { $0.isFinite ? min(max(0.75 + ($0 * 0.25), 0), 1) : nil },
         status: NSLocalizedString(
           "ExtractingUpdateStatus",
           comment: "Update progress state of extracting the downloaded update"

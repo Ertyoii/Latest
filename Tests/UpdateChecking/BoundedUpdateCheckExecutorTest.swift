@@ -4,6 +4,34 @@ import Synchronization
 import XCTest
 
 final class BoundedUpdateCheckExecutorTest: XCTestCase {
+  func testSerialChecksReportFailuresInOrderAndStopOnCancellation() async throws {
+    enum Failure: Error { case rejected }
+    let completed = Mutex([Int]())
+    let task = Task {
+      await BoundedUpdateCheckExecutor(maximumConcurrentTasks: 1).run(
+        [10, 11, 12, 13],
+        onCompletion: { result in
+          completed.withLock { $0.append(result.index) }
+          if result.index == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+        }
+      ) { input -> Int in
+        if input == 11 { throw Failure.rejected }
+        return input
+      }
+    }
+    let execution = await task.value
+    XCTAssertEqual(completed.withLock { $0 }, [0, 1, 2])
+    XCTAssertEqual(execution.results.map(\.index), [0, 1, 2])
+    XCTAssertEqual(try execution.results.first?.result.get(), 10)
+    XCTAssertThrowsError(try execution.results[1].result.get()) {
+      XCTAssertEqual($0 as? Failure, .rejected)
+    }
+    XCTAssertEqual(try execution.results.last?.result.get(), 12)
+    XCTAssertEqual(execution.metrics.scheduledCount, 3)
+    XCTAssertEqual(execution.metrics.completedCount, 3)
+    XCTAssertTrue(execution.metrics.wasCancelled)
+  }
+
   func testStreamingModeDoesNotRetainCompletedResults() async {
     let completedValues = Mutex([Int]())
     let execution = await BoundedUpdateCheckExecutor(maximumConcurrentTasks: 3).run(

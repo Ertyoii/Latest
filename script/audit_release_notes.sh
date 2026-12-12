@@ -77,6 +77,7 @@ else
 fi
 
 only_testing=(
+  "Latest Tests/ReleaseNotesDocumentTest"
   "Latest Tests/ReleaseNotesMarkupTest"
   "Latest Tests/ReleaseNotesCatalogTest"
   "Latest Tests/ReleaseNotesProviderTest"
@@ -99,10 +100,13 @@ fi
 xcode_args=(
   -project "$ROOT_DIR/$PROJECT"
   -scheme "$SCHEME"
+  -testPlan LatestIntegration
   -configuration "$CONFIGURATION"
   -destination "platform=macOS"
   -derivedDataPath "$DERIVED_DATA"
   -resultBundlePath "$RESULT_BUNDLE"
+  -disableAutomaticPackageResolution
+  -onlyUsePackageVersionsFromResolvedFile
   CLANG_MODULE_CACHE_PATH="$MODULE_CACHE"
   OTHER_SWIFT_FLAGS="$swift_flags"
   CODE_SIGNING_ALLOWED=NO
@@ -116,6 +120,8 @@ for test_name in "${only_testing[@]}"; do
 done
 
 xcodebuild "${xcode_args[@]}" test
+xcrun xcresulttool get test-results tests --compact --path "$RESULT_BUNDLE" |
+  /usr/bin/python3 "$ROOT_DIR/script/check_test_selection.py" "${only_testing[@]}"
 
 if [[ "$RUN_INSTALLED_AUDIT" == true ]]; then
   echo

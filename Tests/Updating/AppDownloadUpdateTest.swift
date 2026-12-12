@@ -5,6 +5,47 @@ import XCTest
 @testable import Latest
 
 final class AppDownloadUpdateTest: XCTestCase {
+  func testSharedSessionEnforcesMetadataBudgetBeforeRealResponseCompletes() async throws {
+    for knownSize in [true, false] {
+      let ready = expectation(description: "Loopback server ready")
+      let server = try StreamingDownloadServer(knownSize: knownSize, ready: ready)
+      defer { server.stop() }
+      await fulfillment(of: [ready], timeout: 3)
+      let request = URLRequest(
+        url: try XCTUnwrap(server.url), cachePolicy: .reloadIgnoringLocalCacheData,
+        timeoutInterval: 3)
+      // The server never sends its second chunk. Waiting for completion would time out.
+      do {
+        _ = try await URLSession.shared.data(for: request, maximumResponseSize: 16)
+        XCTFail("Expected size rejection")
+      } catch {
+        XCTAssertEqual((error as? URLError)?.code, .dataLengthExceedsMaximum)
+      }
+    }
+  }
+
+  func testManifestReaderEnforcesByteLimitAndFinalHTTPSURL() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [MetadataBytesProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let request = URLRequest(url: URL(string: "https://example.invalid/understated")!)
+    let expected = MetadataBytesProtocol.body
+    let data = try await AppDownloadSource.metadata(
+      for: request, maximumSize: expected.count, session: session)
+    XCTAssertEqual(data, expected)
+    for (url, limit) in [
+      (request.url!, expected.count - 1),
+      (URL(string: "http://example.invalid/unknown")!, expected.count),
+    ] {
+      do {
+        _ = try await AppDownloadSource.metadata(
+          for: URLRequest(url: url), maximumSize: limit, session: session)
+        XCTFail("Malformed metadata must be rejected")
+      } catch AppDownloadError.invalidMetadata {}
+    }
+  }
+
   func testStandaloneSourceLeavesDiscordToItsNativeUpdater() throws {
     let directory = try temporaryDirectory()
     for (identifier, token, supported) in [
@@ -94,6 +135,36 @@ final class AppDownloadUpdateTest: XCTestCase {
     }
   }
 
+  func testPartialAndErrorResponsesNeverBecomeInstallerFiles() async throws {
+    for status in [206, 404] {
+      let ready = expectation(description: "Loopback server ready")
+      let received = expectation(description: "First chunk received")
+      let server = try StreamingDownloadServer(knownSize: true, ready: ready, status: status)
+      defer { server.stop() }
+      await fulfillment(of: [ready], timeout: 3)
+      let url = try XCTUnwrap(server.url)
+      let destination = try temporaryDirectory().appending(component: "download.zip")
+      let first = Mutex(true)
+      let delegate = BoundedDownloadDelegate(maximumSize: 1_024 * 1_024) { _, _ in
+        if first.withLock({ first in
+          defer { first = false }
+          return first
+        }) {
+          received.fulfill()
+        }
+      }
+      let task = Task { try await delegate.download(from: url, to: destination) }
+      defer { task.cancel() }
+      await fulfillment(of: [received], timeout: 3)
+      server.complete()
+      do {
+        _ = try await task.value
+        XCTFail("Status \(status) cannot supply a complete installer")
+      } catch AppDownloadError.invalidDownload {}
+      XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+    }
+  }
+
   func testInvalidDiskImagePreservesAttachmentError() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let extracted = directory.appendingPathComponent("payload")
@@ -173,6 +244,15 @@ final class AppDownloadUpdateTest: XCTestCase {
     XCTAssertEqual(try release("arm64_golden_gate").url.lastPathComponent, "arm64.dmg")
     XCTAssertEqual(try release("golden_gate").url.lastPathComponent, "intel.dmg")
     XCTAssertEqual(try release("golden_gate").sha256, String(repeating: "b", count: 64))
+    record["variations"] = ["arm64_golden_gate": "missing"]
+    XCTAssertThrowsError(try release("arm64_golden_gate"))
+    record["variations"] =
+      ["golden_gate": ["url": "https://example.com/intel.dmg"], "unrelated": "unsupported"]
+      as [String: Any]
+    XCTAssertEqual(try release("golden_gate").url.lastPathComponent, "intel.dmg")
+    record["sha256"] = String(repeating: "a", count: 64) + "\n"
+    XCTAssertThrowsError(try release("arm64_golden_gate"))
+    record["sha256"] = "no_check"
     record["artifacts"] = [["pkg": ["Installer.pkg"]]]
     XCTAssertThrowsError(try release("arm64_golden_gate"))
     record["artifacts"] = [["app": ["../Other.app"]]]
@@ -180,6 +260,19 @@ final class AppDownloadUpdateTest: XCTestCase {
     record["artifacts"] = [["app": ["Example.app"]]]
     record["url"] = "http://example.com/update.dmg"
     XCTAssertThrowsError(try release("arm64_golden_gate"))
+  }
+
+  func testChecksumIncludesFinalPartialBuffer() throws {
+    let target = try temporaryDirectory().appending(component: "large.zip")
+    var data = Data(repeating: 65, count: 2 * 1_024 * 1_024)
+    data.append(Data("tail".utf8))
+    try data.write(to: target)
+    let expected = "8b82bb8610960ef48926c6f0c2af7b4ad4f8700cd6344d78c7eefac1bb07eb35"
+    try AppDownloadUpdateOperation.verifyChecksum(of: target, expected: expected)
+    data.removeLast()
+    try data.write(to: target)
+    XCTAssertThrowsError(
+      try AppDownloadUpdateOperation.verifyChecksum(of: target, expected: expected))
   }
 
   func testDownloadChecksumRejectsModifiedArchiveAndReplacementRestoresOriginalOnFailure() throws {
@@ -224,6 +317,57 @@ final class AppDownloadUpdateTest: XCTestCase {
       includesEarlyAccess: true)
     XCTAssertEqual(beta.latestVersion, "1.14.4")
     XCTAssertThrowsError(try ObsidianUpdate.verify(Data("tampered".utf8), release: beta))
+  }
+
+  func testObsidianRequiresAnExplicitBooleanPreviewPreference() throws {
+    let settings = try temporaryDirectory().appending(component: "obsidian.json")
+    XCTAssertFalse(ObsidianUpdate.includesEarlyAccess(settingsURL: settings))
+    for value in ["null", "1", "0", "false", "true", #""true""#, "invalid"] {
+      try Data(#"{"insider":\#(value)}"#.utf8).write(to: settings)
+      XCTAssertEqual(
+        ObsidianUpdate.includesEarlyAccess(settingsURL: settings), value == "true", value)
+    }
+  }
+
+  func testStableObsidianIgnoresIncompletePreviewMetadata() throws {
+    let data = Data(
+      #"""
+      {"minimumVersion":"1.1.9","latestVersion":"1.13.7","downloadUrl":"https://example.com/public.asar.gz",
+       "hash":"hash","signature":"signature","beta":{"latestVersion":"1.14.4"}}
+      """#.utf8)
+    let stable = try ObsidianUpdate.release(from: data, includesEarlyAccess: false)
+    XCTAssertEqual(stable.latestVersion, "1.13.7")
+    XCTAssertFalse(stable.isEarlyAccess)
+    XCTAssertThrowsError(try ObsidianUpdate.release(from: data, includesEarlyAccess: true))
+  }
+
+  func testObsidianChoosesInstallerAppOrDirectUpdateUsingLauncherAndChannel() throws {
+    let directory = try temporaryDirectory()
+    let appURL = directory.appending(component: "Obsidian.app")
+    let contents = appURL.appending(component: "Contents")
+    try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+    let app = App.Bundle(
+      version: Version(versionNumber: "1.9.1", buildNumber: nil), name: "Obsidian",
+      bundleIdentifier: "md.obsidian", fileURL: appURL, source: .none,
+      modificationDate: .distantPast)
+    // The app code inside an ASAR can be newer than the installed launcher.
+    for (launcher, preview, label) in [
+      ("1.1.9", false, nil), ("1.5.0", true, "Obsidian"), ("1.1.8", false, "Obsidian Installer"),
+      ("1.1.8", true, "Obsidian Installer"),
+    ] {
+      let plist = try PropertyListEncoder().encode(["CFBundleShortVersionString": launcher])
+      try plist.write(to: contents.appending(component: "Info.plist"))
+      let release = ObsidianUpdate.Release(
+        minimumVersion: "1.1.9", latestVersion: "1.13.7",
+        downloadUrl: URL(string: "https://example.invalid/latest.asar.gz")!,
+        hash: "hash", signature: "signature", isEarlyAccess: preview)
+      let update = try ObsidianUpdate.update(for: app, release: release)
+      XCTAssertTrue(update.updateAvailable)
+      XCTAssertEqual(update.externalUpdaterName, label)
+      XCTAssertEqual(update.source, label == nil ? .directDownload : .vendor)
+      XCTAssertEqual(update.usesBuiltInUpdater, label == nil)
+      XCTAssertNotNil(update.releaseNotes)
+    }
   }
 
   func testCandidateCompatibilityRejectsNewerOSAndWrongArchitecture() throws {
@@ -278,6 +422,29 @@ final class AppDownloadUpdateTest: XCTestCase {
     XCTAssertEqual(try String(contentsOf: older, encoding: .utf8), "usable older payload")
     XCTAssertFalse(
       FileManager.default.fileExists(atPath: stage.appendingPathComponent("original").path))
+  }
+
+  func testPayloadReplacementLeavesDirectoriesAndLinksUntouched() throws {
+    let manager = FileManager.default
+    let root = try temporaryDirectory()
+    let stage = root.appending(component: "stage")
+    let candidate = stage.appending(component: "candidate.asar")
+    let folder = root.appending(component: "directory.asar")
+    let original = folder.appending(component: "important")
+    let link = root.appending(component: "link.asar")
+    try manager.createDirectory(at: stage, withIntermediateDirectories: true)
+    try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+    try Data("keep".utf8).write(to: original)
+    try manager.createSymbolicLink(at: link, withDestinationURL: original)
+    for destination in [link, folder] {
+      try Data("new".utf8).write(to: candidate)
+      XCTAssertThrowsError(
+        try DownloadUpdateOperation.replaceItem(
+          at: destination, with: candidate, backupDirectory: stage))
+      XCTAssertTrue(manager.fileExists(atPath: candidate.path))
+      XCTAssertEqual(try String(contentsOf: original, encoding: .utf8), "keep")
+      XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: link.path), original.path)
+    }
   }
 
   func testCancellationStopsPreparationButCannotInterruptCommittedReplacement() async throws {
@@ -419,7 +586,7 @@ private final class StreamingDownloadServer: Sendable {
     listener.port.flatMap { URL(string: "http://127.0.0.1:\($0.rawValue)/update.zip") }
   }
 
-  init(knownSize: Bool, ready: XCTestExpectation) throws {
+  init(knownSize: Bool, ready: XCTestExpectation, status: Int = 200) throws {
     let parameters = NWParameters.tcp
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     listener = try NWListener(using: parameters)
@@ -431,7 +598,7 @@ private final class StreamingDownloadServer: Sendable {
       incoming.start(queue: queue)
       incoming.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [self] _, _, _, error in
         guard error == nil else { return }
-        var headers = "HTTP/1.1 200 OK\r\nConnection: close\r\n"
+        var headers = "HTTP/1.1 \(status) Response\r\nConnection: close\r\n"
         if knownSize { headers += "Content-Length: \(payload.count * 2)\r\n" }
         incoming.send(
           content: Data((headers + "\r\n").utf8) + payload,

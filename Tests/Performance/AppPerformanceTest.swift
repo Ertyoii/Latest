@@ -426,8 +426,11 @@ private final class ImmediateReleaseNotesProvider: ReleaseNotesProviding {
     self.text = text
   }
 
+  func cancel() {}
+
   func releaseNotes(
     for app: Latest.App,
+    cacheKey: ReleaseNotesCacheKey?,
     with completion: @escaping ReleaseNotesProvider.Completion
   ) {
     completion(.success(text))

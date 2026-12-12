@@ -22,6 +22,10 @@ extension App {
     /// The display name of the app
     let name: String
 
+    /// Reused for ordering and searching across scans of the same installation.
+    let lowercasedName: String
+    let nameIsASCII: Bool
+
     /// The unique identifier of the bundle, equal to the URL of the bundle.
     var identifier: Identifier { fileURL }
 
@@ -47,6 +51,8 @@ extension App {
     ) {
       self.version = version
       self.name = name
+      self.lowercasedName = name.lowercased()
+      self.nameIsASCII = name.utf8.allSatisfy { $0 < 128 }
       self.bundleIdentifier = bundleIdentifier
       self.fileURL = fileURL
       self.source = source

@@ -14,16 +14,18 @@ extension ReleaseNotesMarkup {
     } else {
       displayText = Self.decodingHTMLEntities(in: text)
     }
-    guard !Self.looksLikeBinaryOrMojibakeText(displayText),
-      !Self.looksLikeWebPageChrome(displayText)
+    guard !Self.looksLikeBinaryOrMojibakeText(displayText) else { return false }
+    let sourceLines = displayText.components(separatedBy: .newlines)
+    guard !Self.looksLikeWebPageChrome(displayText, lines: sourceLines)
     else {
       return false
     }
 
-    let lines = displayText.components(separatedBy: .newlines).map {
+    let lines = sourceLines.map {
       cleaningInlineMarkdown(in: $0).trimmingCharacters(in: .whitespaces)
     }
-    let navigation = Set(lines.map { $0.lowercased() })
+    let lowercasedLines = lines.map { $0.lowercased() }
+    let navigation = Set(lowercasedLines)
     if navigation.contains("conversation")
       && (navigation.contains("files changed") || navigation.contains("checks"))
     {
@@ -46,26 +48,26 @@ extension ReleaseNotesMarkup {
       return false
     }
     let bodyLines = lines.enumerated().filter { index, line in
-      if index > 0, lines[index - 1].lowercased().hasSuffix("requires") { return false }
-      let label = line.replacingOccurrences(
-        of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+      if index > 0, lowercasedLines[index - 1].hasSuffix("requires") { return false }
       if looksLikeVersionBoundary(line) || looksLikeDateReleaseBoundary(line) { return false }
-      if label.range(
-        of:
-          #"(?i)^(download\b|extended stable\b|requires\b|.*\brequires\s*$|for Intel & Apple|macOS.*Version|What's New in|What’s New in)"#,
-        options: .regularExpression) != nil
-      {
-        return false
-      }
+      let label =
+        line.hasPrefix("#")
+        ? line.replacingOccurrences(
+          of: #"^#{1,6}\s+"#, with: "", options: .regularExpression) : line
+      let range = NSRange(location: 0, length: label.utf16.count)
+      if Regexes.nonBodyLine.firstMatch(in: label, range: range) != nil { return false }
       return ![
         "download", "release notes", "changelog", "description", "platforms", "type",
         "what it makes", "the manifest",
       ].contains(label.lowercased())
     }
     var informationText = bodyLines.map(\.element).joined(separator: "\n")
-    informationText = replacingMatches(in: informationText, matching: Regexes.rawURL, with: " ")
-    informationText = replacingMatches(
-      in: informationText, matching: Regexes.markdownLink, with: " ")
+    if informationText.utf8.contains(UInt8(ascii: ":")) {
+      informationText = replacingMatches(in: informationText, matching: Regexes.rawURL, with: " ")
+    }
+    if informationText.utf8.contains(UInt8(ascii: "[")) {
+      informationText = replacingMarkdownLinks(in: informationText, with: .space)
+    }
     informationText = replacingMatches(
       in: informationText, matching: Regexes.versionNumber, with: " ")
     if let relevantVersion, !relevantVersion.isEmpty {
@@ -76,16 +78,21 @@ extension ReleaseNotesMarkup {
     informationText = replacingMatches(in: informationText, matching: Regexes.isoDate, with: " ")
 
     let lowercasedInformationText = informationText.lowercased()
-    let words = lowercasedInformationText.matches(of: /\p{L}[\p{L}\p{M}\p{N}+-]{1,}/).map {
-      String(lowercasedInformationText[$0.range])
-    }
-    let meaningfulWords = words.filter { !Self.genericReleaseNoteWords.contains($0) }
-
-    let meaningfulText = meaningfulWords.joined()
     // CJK languages can express a complete change in a few characters without
     // spaces. Keep the existing word/length checks for other scripts.
-    let cjkCount = meaningfulText.unicodeScalars.filter(Self.isCJKCharacter).count
-    return meaningfulWords.count >= 2 || meaningfulText.count >= 14 || cjkCount >= 6
+    var foundWord = false
+    var remaining = lowercasedInformationText[...]
+    while let match = remaining.firstMatch(of: /\p{L}[\p{L}\p{M}\p{N}+-]{1,}/) {
+      let word = remaining[match.range]
+      remaining = remaining[match.range.upperBound...]
+      guard !genericReleaseNoteWords.contains(String(word)) else { continue }
+      if foundWord || word.count >= 14 || word.unicodeScalars.filter(Self.isCJKCharacter).count >= 6
+      {
+        return true
+      }
+      foundWord = true
+    }
+    return false
   }
 
   static func normalizedReleaseLine(_ line: String) -> String {
@@ -148,8 +155,9 @@ extension ReleaseNotesMarkup {
       || (0xAC00...0xD7AF).contains(scalar.value)
   }
 
-  private static func looksLikeWebPageChrome(_ text: String) -> Bool {
-    let lines = text.components(separatedBy: .newlines).map {
+  private static func looksLikeWebPageChrome(_ text: String, lines source: [String]) -> Bool {
+    guard source.count >= 12 else { return false }
+    let lines = source.map {
       $0.trimmingCharacters(in: .whitespacesAndNewlines)
     }.filter { !$0.isEmpty }
     guard lines.count >= 12 else { return false }
@@ -161,15 +169,15 @@ extension ReleaseNotesMarkup {
 
     let lowercased = text.lowercased()
     let hasReleaseTerms = Self.webPageChromeReleaseTerms.contains { lowercased.contains($0) }
-    if lines.count >= 30 && !hasReleaseTerms {
-      return true
-    }
+    guard !hasReleaseTerms else { return false }
+    if lines.count >= 30 { return true }
+    guard lines.count >= 18 else { return false }
 
     let shortNavigationLikeLines = lines.filter { line in
       let wordCount = line.split(separator: " ").count
       return wordCount <= 5 && !line.contains(".") && !line.contains(":")
     }
-    return lines.count >= 18 && shortNavigationLikeLines.count >= 12 && !hasReleaseTerms
+    return shortNavigationLikeLines.count >= 12
   }
 
   static func removingDuplicateLeadingLines(_ text: String) -> String {
@@ -240,14 +248,18 @@ extension ReleaseNotesMarkup {
   static func normalizedPlainText(_ text: String) -> String {
     var result = Self.removingMarkdownFrontMatter(from: text)
     result = Self.removingMDXScaffolding(from: result)
-    result = result.replacingOccurrences(
-      of: #"(?i)(\s·\s*Changelog)\s+"#, with: "$1\n", options: .regularExpression)
-    result = result.replacingOccurrences(
-      of: #"(?i)(^|\s)(v?\d+(?:\.\d+){1,}\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4})\s+(?!·)"#,
-      with: "$1$2\n", options: .regularExpression)
-    result = result.replacingOccurrences(
-      of: #"(\S)\s+(?=v?\d+(?:\.\d+){1,}\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}\b)"#, with: "$1\n",
-      options: [.regularExpression, .caseInsensitive])
+    if result.contains("·") {
+      result = result.replacingOccurrences(
+        of: #"(?i)(\s·\s*Changelog)\s+"#, with: "$1\n", options: .regularExpression)
+    }
+    if result.utf8.contains(UInt8(ascii: ",")), result.utf8.contains(UInt8(ascii: ".")) {
+      result = result.replacingOccurrences(
+        of: #"(?i)(^|\s)(v?\d+(?:\.\d+){1,}\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4})\s+(?!·)"#,
+        with: "$1$2\n", options: .regularExpression)
+      result = result.replacingOccurrences(
+        of: #"(\S)\s+(?=v?\d+(?:\.\d+){1,}\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}\b)"#, with: "$1\n",
+        options: [.regularExpression, .caseInsensitive])
+    }
 
     let lines = result.components(separatedBy: .newlines).map {
       Self.splittingRepeatedHeadingPrefix(in: $0)
@@ -256,6 +268,7 @@ extension ReleaseNotesMarkup {
   }
 
   private static func removingMarkdownFrontMatter(from text: String) -> String {
+    guard text.range(of: "---", options: .literal) != nil else { return text }
     let normalizedText = text.replacingOccurrences(of: "\r\n", with: "\n")
     if let compactRange = normalizedText.range(
       of: #"(?s)\A---\s+.*?\s+---\s*"#, options: .regularExpression)
@@ -292,13 +305,11 @@ extension ReleaseNotesMarkup {
   private static func removingMDXScaffolding(from text: String) -> String {
     let lines = text.components(separatedBy: .newlines).compactMap { line -> String? in
       let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
-      if trimmedLine.range(
-        of: #"^(import|export)\s+"#, options: [.regularExpression, .caseInsensitive]) != nil
-      {
-        return nil
-      }
-      if trimmedLine.range(
-        of: #"^</?[A-Z][A-Za-z0-9]*(?:\s+[^>]*)?/?>$"#, options: .regularExpression) != nil
+      let range = NSRange(location: 0, length: trimmedLine.utf16.count)
+      if Regexes.mdxDeclaration.firstMatch(in: trimmedLine, range: range) != nil { return nil }
+      if trimmedLine.hasPrefix("<"),
+        trimmedLine.range(
+          of: #"^</?[A-Z][A-Za-z0-9]*(?:\s+[^>]*)?/?>$"#, options: .regularExpression) != nil
       {
         return nil
       }
@@ -307,20 +318,88 @@ extension ReleaseNotesMarkup {
     return lines.joined(separator: "\n")
   }
 
+  /// Locate a [label]( prefix. A failed closing bracket also rules out every
+  /// opening bracket inside its label, so malformed input needs only one pass.
+  static func firstMarkdownLabel(
+    in bytes: Substring.UTF8View, imageOnly: Bool = false, allowEmpty: Bool = false
+  ) -> Range<String.Index>? {
+    var cursor = bytes.startIndex
+    while let open = bytes[cursor...].firstIndex(of: UInt8(ascii: "[")) {
+      let start = bytes.index(after: open)
+      if imageOnly && (open == cursor || bytes[bytes.index(before: open)] != UInt8(ascii: "!")) {
+        cursor = start
+        continue
+      }
+      guard let end = bytes[start...].firstIndex(of: UInt8(ascii: "]")) else { break }
+      cursor = bytes.index(after: end)
+      guard allowEmpty || start < end, cursor < bytes.endIndex,
+        bytes[cursor] == UInt8(ascii: "(")
+      else { continue }
+      return start..<end
+    }
+    return nil
+  }
+
+  private enum MarkdownReplacement { case imageLabel, linkLabel, space }
+
+  private static func replacingMarkdownLinks(in text: String, with replacement: MarkdownReplacement)
+    -> String
+  {
+    let bytes = text.utf8
+    var cursor = bytes.startIndex
+    var copied = cursor
+    var output = [UInt8]()
+    let image = replacement == .imageLabel
+    while let label = firstMarkdownLabel(
+      in: bytes[cursor...], imageOnly: image, allowEmpty: replacement != .linkLabel)
+    {
+      let destination = bytes.index(label.upperBound, offsetBy: 2)
+      guard let close = bytes[destination...].firstIndex(of: UInt8(ascii: ")")) else { break }
+      cursor = bytes.index(after: close)
+      guard destination < close else { continue }
+      let start = bytes.index(label.lowerBound, offsetBy: image ? -2 : -1)
+      output.append(contentsOf: bytes[copied..<start])
+      if replacement == .space {
+        output.append(UInt8(ascii: " "))
+      } else {
+        output.append(contentsOf: bytes[label])
+      }
+      copied = cursor
+    }
+    guard copied != bytes.startIndex else { return text }
+    output.append(contentsOf: bytes[copied...])
+    return String(decoding: output, as: UTF8.self)
+  }
+
   static func cleaningInlineMarkdown(in text: String) -> String {
+    guard
+      text.utf8.contains(where: {
+        $0 == UInt8(ascii: "[") || $0 == UInt8(ascii: "`") || $0 == UInt8(ascii: "*")
+          || $0 == UInt8(ascii: "_")
+      })
+    else { return text }
     var result = text
-    result = result.replacingOccurrences(
-      of: #"\!\[([^\]]*)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
-    result = result.replacingOccurrences(
-      of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
-    result = result.replacingOccurrences(
-      of: #"`([^`\n]+)`"#, with: "$1", options: .regularExpression)
-    result = result.replacingOccurrences(
-      of: #"(?s)\*\*([^*]+)\*\*"#, with: "$1", options: .regularExpression)
-    result = result.replacingOccurrences(
-      of: #"(?s)__([^_]+)__"#, with: "$1", options: .regularExpression)
-    result = result.replacingOccurrences(of: "**", with: "")
-    result = result.replacingOccurrences(of: "__", with: "")
+    if result.utf8.contains(UInt8(ascii: "[")) {
+      if result.utf8.contains(UInt8(ascii: "!")) {
+        result = replacingMarkdownLinks(in: result, with: .imageLabel)
+      }
+      result = replacingMarkdownLinks(in: result, with: .linkLabel)
+    }
+    if result.utf8.contains(UInt8(ascii: "`")) {
+      result = replacingMatches(in: result, matching: Regexes.codeLabel, with: "$1")
+    }
+    if result.utf8.contains(UInt8(ascii: "*")) {
+      result = replacingMatches(in: result, matching: Regexes.boldLabel, with: "$1")
+    }
+    if result.utf8.contains(UInt8(ascii: "_")) {
+      result = replacingMatches(in: result, matching: Regexes.strongLabel, with: "$1")
+    }
+    if result.utf8.contains(UInt8(ascii: "*")) {
+      result = result.replacingOccurrences(of: "**", with: "")
+    }
+    if result.utf8.contains(UInt8(ascii: "_")) {
+      result = result.replacingOccurrences(of: "__", with: "")
+    }
     return result
   }
 
@@ -328,9 +407,10 @@ extension ReleaseNotesMarkup {
     let tokens = line.split(separator: " ")
     guard tokens.count >= 6 else { return line }
 
+    let firstToken = Self.normalizedToken(tokens[0])
     for headingLength in 2...min(8, tokens.count - 3) {
       let repeatedTokenIndex = headingLength
-      guard Self.normalizedToken(tokens[0]) == Self.normalizedToken(tokens[repeatedTokenIndex]),
+      guard firstToken == Self.normalizedToken(tokens[repeatedTokenIndex]),
         Self.looksLikeBodyStart(tokens[repeatedTokenIndex...])
       else {
         continue
@@ -345,7 +425,13 @@ extension ReleaseNotesMarkup {
   }
 
   private static func normalizedToken(_ token: Substring) -> String {
-    token.trimmingCharacters(in: .punctuationCharacters).lowercased()
+    let punctuation = CharacterSet.punctuationCharacters
+    if let first = token.unicodeScalars.first, let last = token.unicodeScalars.last,
+      !punctuation.contains(first), !punctuation.contains(last)
+    {
+      return token.lowercased()
+    }
+    return token.trimmingCharacters(in: punctuation).lowercased()
   }
 
   private static func looksLikeBodyStart(_ tokens: ArraySlice<Substring>) -> Bool {

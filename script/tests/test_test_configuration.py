@@ -47,6 +47,19 @@ class TestConfigurationTest(unittest.TestCase):
         return [self.objects[identifier]["buildSettings"]
                 for identifier in config_list["buildConfigurations"]]
 
+    def test_all_swift_files_are_compiled_by_their_owning_targets(self):
+        for folder, owners in (
+            ("Latest", ("Latest",)),
+            ("Tests", ("Latest Tests", "Latest Unit Tests")),
+            ("UpdateInstaller", ("UpdateInstaller",)),
+        ):
+            directory = ROOT / folder
+            compiled = {self.paths[ref] for name in owners
+                        for ref in self.sources(self.targets[name])
+                        if self.paths[ref].is_relative_to(directory)}
+            with self.subTest(folder=folder):
+                self.assertEqual(compiled, set(directory.rglob("*.swift")))
+
     def test_app_versions_have_bundled_offline_release_notes(self):
         target = self.targets["Latest"]
         catalog = ROOT / "Latest/Resources/LatestReleaseNotes.json"

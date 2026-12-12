@@ -330,10 +330,7 @@ struct SignedReleaseNotesCatalogClient: Sendable {
         ?? bundle.object(forInfoDictionaryKey: "ReleaseNotesCatalogPublicKey") as? String
       guard let urlString,
         let remoteURL = URL(string: urlString),
-        remoteURL.scheme?.lowercased() == "https",
-        remoteURL.host != nil,
-        remoteURL.user == nil,
-        remoteURL.password == nil,
+        remoteURL.isHTTPSWithoutCredentials,
         let publicKeyString,
         let publicKey = Data(base64Encoded: publicKeyString),
         (try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey)) != nil
@@ -367,69 +364,59 @@ struct SignedReleaseNotesCatalogClient: Sendable {
     self.cache = cache
   }
 
-  func load() async throws -> LoadedReleaseNotesCatalog {
-    let fallback = try ReleaseNotesCatalogCodec.decodeBundled(bundledCatalogData)
+  func load(isCurrent: @Sendable () -> Bool = { true }) async throws -> LoadedReleaseNotesCatalog {
+    func bundled(_ reason: ReleaseNotesCatalogRemoteRejection) throws -> LoadedReleaseNotesCatalog {
+      LoadedReleaseNotesCatalog(
+        document: try ReleaseNotesCatalogCodec.decodeBundled(bundledCatalogData),
+        origin: .bundledFallback(reason))
+    }
+    try Task.checkCancellation()
     guard configuration.isEnabled else {
-      return LoadedReleaseNotesCatalog(document: fallback, origin: .bundledFallback(.disabled))
+      return try bundled(.disabled)
     }
-
-    let cachedEnvelope = cache?.load()
-    do {
-      let remote = try await loadRemote(cachedEnvelope: cachedEnvelope)
-      return LoadedReleaseNotesCatalog(
-        document: remote.document,
-        origin: remote.wasNotModified ? .remoteCache : .remote
-      )
-    } catch let rejection as ReleaseNotesCatalogRemoteRejection {
-      if let cachedEnvelope,
-        let cachedDocument = try? verifiedDocument(from: cachedEnvelope.envelopeData)
-      {
-        return LoadedReleaseNotesCatalog(
-          document: cachedDocument,
-          origin: .remoteCacheFallback(rejection)
-        )
-      }
-      return LoadedReleaseNotesCatalog(document: fallback, origin: .bundledFallback(rejection))
-    } catch {
-      if let cachedEnvelope,
-        let cachedDocument = try? verifiedDocument(from: cachedEnvelope.envelopeData)
-      {
-        return LoadedReleaseNotesCatalog(
-          document: cachedDocument,
-          origin: .remoteCacheFallback(.network)
-        )
-      }
-      return LoadedReleaseNotesCatalog(document: fallback, origin: .bundledFallback(.network))
-    }
-  }
-
-  private struct RemoteLoadResult {
-    let document: ReleaseNotesCatalogDocument
-    let wasNotModified: Bool
-  }
-
-  private func loadRemote(cachedEnvelope: ReleaseNotesCatalogDiskCache.Record?) async throws
-    -> RemoteLoadResult
-  {
-    guard let remoteURL = configuration.remoteURL,
-      remoteURL.scheme?.lowercased() == "https",
-      remoteURL.host != nil,
-      remoteURL.user == nil,
-      remoteURL.password == nil,
+    guard let remoteURL = configuration.remoteURL, remoteURL.isHTTPSWithoutCredentials,
       configuration.publicKey != nil
-    else {
-      throw ReleaseNotesCatalogRemoteRejection.invalidConfiguration
-    }
+    else { return try bundled(.invalidConfiguration) }
+    let sourceKey = SHA256Hex.digest(of: remoteURL.absoluteString)
 
+    // Only revalidate a previously verified catalog. A damaged envelope or
+    // changed public key otherwise leaves us stuck on a 304 indefinitely.
+    let cached = cache?.load(maximumEnvelopeSize: configuration.maximumEnvelopeSize).flatMap {
+      record -> VerifiedCache? in
+      guard record.sourceKey == sourceKey,
+        let document = try? verifiedDocument(from: record.envelopeData)
+      else { return nil }
+      return VerifiedCache(record: record, document: document)
+    }
+    do {
+      return try await loadRemote(
+        from: remoteURL, sourceKey: sourceKey, cached: cached, isCurrent: isCurrent)
+    } catch {
+      try Task.checkCancellation()
+      let rejection = error as? ReleaseNotesCatalogRemoteRejection ?? .network
+      guard let cached else { return try bundled(rejection) }
+      return LoadedReleaseNotesCatalog(
+        document: cached.document, origin: .remoteCacheFallback(rejection))
+    }
+  }
+
+  private struct VerifiedCache {
+    let record: ReleaseNotesCatalogDiskCache.Record
+    let document: ReleaseNotesCatalogDocument
+  }
+
+  private func loadRemote(
+    from remoteURL: URL, sourceKey: String, cached: VerifiedCache?, isCurrent: @Sendable () -> Bool
+  ) async throws -> LoadedReleaseNotesCatalog {
     var request = URLRequest(
       url: remoteURL,
-      cachePolicy: .reloadRevalidatingCacheData,
+      cachePolicy: cached == nil ? .reloadIgnoringLocalCacheData : .reloadRevalidatingCacheData,
       timeoutInterval: 10
     )
-    if let eTag = cachedEnvelope?.eTag {
+    if let eTag = cached?.record.eTag {
       request.setValue(eTag, forHTTPHeaderField: "If-None-Match")
     }
-    if let lastModified = cachedEnvelope?.lastModified {
+    if let lastModified = cached?.record.lastModified {
       request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
     }
     let response: ReleaseNotesFetchResponse
@@ -443,19 +430,19 @@ struct SignedReleaseNotesCatalogClient: Sendable {
     } catch {
       throw ReleaseNotesCatalogRemoteRejection.network
     }
-    guard let httpResponse = response.response as? HTTPURLResponse else {
+    try Task.checkCancellation()
+    guard let httpResponse = response.response as? HTTPURLResponse,
+      httpResponse.url?.isHTTPSWithoutCredentials == true
+    else {
       throw ReleaseNotesCatalogRemoteRejection.http
     }
     if httpResponse.statusCode == 304 {
-      guard let cachedEnvelope else {
+      guard let cached else {
         throw ReleaseNotesCatalogRemoteRejection.http
       }
-      return RemoteLoadResult(
-        document: try verifiedDocument(from: cachedEnvelope.envelopeData),
-        wasNotModified: true
-      )
+      return LoadedReleaseNotesCatalog(document: cached.document, origin: .remoteCache)
     }
-    guard (200..<300).contains(httpResponse.statusCode) else {
+    guard httpResponse.statusCode == 200 else {
       throw ReleaseNotesCatalogRemoteRejection.http
     }
     guard response.data.count <= configuration.maximumEnvelopeSize,
@@ -465,14 +452,16 @@ struct SignedReleaseNotesCatalogClient: Sendable {
     }
 
     let document = try verifiedDocument(from: response.data)
+    try Task.checkCancellation()
     cache?.store(
       ReleaseNotesCatalogDiskCache.Record(
+        sourceKey: sourceKey,
         envelopeData: response.data,
         eTag: httpResponse.value(forHTTPHeaderField: "ETag"),
         lastModified: httpResponse.value(forHTTPHeaderField: "Last-Modified")
-      )
+      ), isCurrent: isCurrent
     )
-    return RemoteLoadResult(document: document, wasNotModified: false)
+    return LoadedReleaseNotesCatalog(document: document, origin: .remote)
   }
 
   private func verifiedDocument(from envelopeData: Data) throws -> ReleaseNotesCatalogDocument {
@@ -516,13 +505,16 @@ struct SignedReleaseNotesCatalogClient: Sendable {
 
 final class ReleaseNotesCatalogDiskCache: Sendable {
   struct Record: Codable, Equatable, Sendable {
+    let sourceKey: String
     let envelopeData: Data
     let eTag: String?
     let lastModified: String?
   }
 
   private let url: URL?
-  private let lock = Mutex(())
+  // Successive live clients are separate instances pointing at the same
+  // catalog file. Only serialize generation checks and atomic replacements.
+  private static let writeLock = Mutex(())
 
   init(url: URL?) {
     self.url = url
@@ -538,31 +530,33 @@ final class ReleaseNotesCatalogDiskCache: Sendable {
     return ReleaseNotesCatalogDiskCache(url: url)
   }
 
-  func load() -> Record? {
-    lock.withLock { _ in
-      guard let url,
-        let data = try? Data(contentsOf: url),
-        let record = try? PropertyListDecoder().decode(Record.self, from: data)
-      else {
-        return nil
-      }
-      return record
+  func load(maximumEnvelopeSize: Int = 1_024 * 1_024) -> Record? {
+    // Allow a bounded amount of plist and HTTP validator overhead.
+    let (limit, overflow) = maximumEnvelopeSize.addingReportingOverflow(64 * 1_024)
+    guard !overflow, let url,
+      let data = BoundedFile.read(url, maximumSize: limit),
+      let record = try? PropertyListDecoder().decode(Record.self, from: data),
+      record.envelopeData.count <= maximumEnvelopeSize
+    else {
+      return nil
     }
+    return record
   }
 
-  func store(_ record: Record) {
-    lock.withLock { _ in
-      guard let url else { return }
-      do {
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .binary
-        let data = try encoder.encode(record)
+  func store(_ record: Record, isCurrent: @Sendable () -> Bool = { true }) {
+    guard let url else { return }
+    do {
+      let encoder = PropertyListEncoder()
+      encoder.outputFormat = .binary
+      let data = try encoder.encode(record)
+      try Self.writeLock.withLock { _ in
+        guard !Task.isCancelled, isCurrent() else { return }
         try FileManager.default.createDirectory(
           at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
-      } catch {
-        try? FileManager.default.removeItem(at: url)
       }
+    } catch {
+      // Atomic write failures must leave the previous cache intact.
     }
   }
 }

@@ -22,10 +22,13 @@ struct AppStoreUpdateOffer: Sendable {
     var request = URLRequest(
       url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
     request.httpShouldHandleCookies = false
-    guard let (data, response) = try? await session.data(for: request),
+    guard
+      let (data, response) = try? await session.data(
+        for: request, maximumResponseSize: 4 * 1024 * 1024),
       !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200,
-      response.url?.scheme == "https", response.url?.host == "apps.apple.com",
-      response.url?.lastPathComponent == url.lastPathComponent, data.count <= 4 * 1024 * 1024
+      response.url?.isHTTPSWithoutCredentials == true, response.url?.host == "apps.apple.com",
+      response.url?.port == nil,
+      response.url?.lastPathComponent == url.lastPathComponent
     else { return nil }
     return Self(
       html: data, itemIdentifier: itemIdentifier, bundleIdentifiers: bundleIdentifiers,

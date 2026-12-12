@@ -4,11 +4,10 @@
 import Foundation
 
 enum NavicatReleaseNotesExtractor {
-  static func navicatMacReleaseText(fromHTML html: String, version: String?, pageURL: URL)
+  static func navicatMacReleaseText(fromHTML html: String, version: String?)
     -> String?
   {
-    guard pageURL.host?.localizedCaseInsensitiveContains("navicat.com") == true,
-      let text = ReleaseNotesMarkup.plainText(fromHTML: html)
+    guard let text = ReleaseNotesMarkup.plainText(fromHTML: html)
     else {
       return nil
     }
