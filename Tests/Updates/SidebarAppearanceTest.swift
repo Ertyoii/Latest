@@ -48,11 +48,6 @@ final class SidebarAppearanceTest: XCTestCase {
         },
         "The row must expose the refreshed available version")
       try assertVersionGlyphs(expectedNew, in: bitmap, top: 38)
-      let attachment = XCTAttachment(
-        image: NSImage(cgImage: try XCTUnwrap(bitmap.cgImage), size: bitmap.size))
-      attachment.name = "chrome-row-new-version-\(remoteVersion)"
-      attachment.lifetime = .keepAlways
-      add(attachment)
     }
   }
 
@@ -80,7 +75,6 @@ final class SidebarAppearanceTest: XCTestCase {
     let fixture = try await SidebarInputFixture.make(
       apps: [app], selected: app, searchFocusController: search, testCase: self)
     defer { fixture.window.close() }
-    try await fixture.activate()
     try fixture.click(row: XCTUnwrap(fixture.model.snapshot.firstIndex(of: app)))
     for emphasized in [true, false] {
       if !emphasized {

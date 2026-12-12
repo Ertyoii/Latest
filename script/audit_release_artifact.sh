@@ -42,12 +42,6 @@ else
   pass "Release executable has no LLVM coverage instrumentation"
 fi
 
-if rg -q 'AppearanceFixture' < <(strings "$EXECUTABLE_PATH"); then
-  fail "test-only AppearanceFixture is present in the Release executable"
-else
-  pass "test-only AppearanceFixture is absent from the Release executable"
-fi
-
 if rg -q 'LATEST_LOCAL_UAT_FIXTURE|Latest-UAT-' < <(strings "$EXECUTABLE_PATH"); then
 	fail "debug-only local UAT fixture is present in the Release executable"
 else
@@ -56,7 +50,7 @@ fi
 
 allowed_bridges=(
 	"Latest/Platform/AppKit/SidebarScrollConfiguration.swift"
-	"Latest/Platform/AppKit/WindowAccessor.swift"
+	"Latest/Platform/AppKit/InitialWindowFocus.swift"
 )
 
 bridge_files=()
@@ -64,7 +58,6 @@ while IFS= read -r bridge_file; do
   bridge_files+=("${bridge_file#"$ROOT_DIR/"}")
 done < <(rg -l 'NS(View|ViewController)Representable' "$ROOT_DIR/Latest" \
   --glob '*.swift' \
-  --glob '!**/AppearanceFixtures.swift' \
   | sort)
 
 unexpected_bridge_count=0

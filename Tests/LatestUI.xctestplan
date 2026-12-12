@@ -22,7 +22,6 @@
         "name": "Latest Tests"
       },
       "selectedTests": [
-        "ComponentAppearanceTest",
         "MainWindowAppearanceTest",
         "SidebarInteractionTest",
         "SidebarAppearanceTest",

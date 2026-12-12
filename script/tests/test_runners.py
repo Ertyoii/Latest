@@ -1,3 +1,5 @@
+import itertools
+import json
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +19,8 @@ class RunnerArgumentsTest(unittest.TestCase):
         self.script = self.root / "script"
         self.script.mkdir()
         (self.script / "tests").mkdir()
+        (self.root / "Tests").mkdir()
+        shutil.copy2(SCRIPTS.parent / "Tests/LatestUI.xctestplan", self.root / "Tests")
         for name in ("test.sh", "build_and_run.sh"):
             shutil.copy2(SCRIPTS / name, self.script / name)
         checker = self.script / "check_structure.sh"
@@ -38,7 +42,7 @@ class RunnerArgumentsTest(unittest.TestCase):
             command.chmod(0o755)
         self.environment = dict(os.environ, PATH=str(commands) + ":" + os.environ["PATH"],
                                 CALLS=str(self.calls), ARGUMENTS=str(self.arguments),
-                                LANE=str(self.lane), LATEST_UI_TESTS="1")
+                                LANE=str(self.lane), LATEST_UI_TESTS="1", TEST_RUNNER_LATEST_UI_TESTS="1")
 
     def run_script(self, name, *arguments):
         return subprocess.run([str(self.script / name), *arguments], env=self.environment,
@@ -70,7 +74,9 @@ class RunnerArgumentsTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.arguments.unlink(missing_ok=True)
                 self.lane.unlink(missing_ok=True)
-                filters = ["-skip-testing:Latest Tests/Example", "-only-testing:Latest Tests/Selected"]
+                suite = "SidebarInteractionTest" if mode == "--ui" else "UpdateQueueTest"
+                filters = [f"-skip-testing:Latest Tests/{suite}/testExample",
+                           f"-only-testing:Latest Tests/{suite}"]
                 result = self.run_script("test.sh", mode, *filters)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = self.invocations()
@@ -96,20 +102,62 @@ class RunnerArgumentsTest(unittest.TestCase):
         for call in calls:
             self.assertEqual(call[call.index("-enableCodeCoverage") + 1], "YES")
 
-    def test_all_routes_unit_selection_without_launching_a_hosted_lane(self):
-        selection = "-only-testing:Latest Unit Tests/VersionParserTest"
-        result = self.run_script("test.sh", "--all", selection)
+    def test_background_runs_both_noninteractive_lanes(self):
+        result = self.run_script("test.sh", "--background")
         self.assertEqual(result.returncode, 0, result.stderr)
-        calls = self.invocations()
-        self.assertEqual(len(calls), 1)
-        self.assertIn(selection, calls[0])
-        self.assertEqual(calls[0][calls[0].index("-scheme") + 1], "Latest Unit Tests")
-        self.assertEqual(self.lane.read_text().strip(), "0:0")
+        self.assertEqual(self.lane.read_text().splitlines(), ["0:0", "0:0"])
+        unit, integration = self.invocations()
+        self.assertIn("Latest Unit Tests", unit)
+        self.assertIn("LatestIntegration", integration)
+
+    def test_all_routes_only_selected_classes_and_methods(self):
+        unit = "-only-testing:Latest Unit Tests/VersionParserTest"
+        background = "-only-testing:Latest Tests/UpdateQueueTest/testFinishedUpdateOperationIsRemovedFromLookupIndex"
+        ui = "-only-testing:Latest Tests/SidebarInteractionTest"
+        target = "-only-testing:Latest Tests"
+        for selections, expected in (
+            ([unit], [("Latest Unit Tests", unit)]),
+            ([background], [("LatestIntegration", background)]),
+            ([ui], [("LatestUI", ui)]),
+            ([ui, background], [("LatestIntegration", background), ("LatestUI", ui)]),
+            ([target], [("LatestIntegration", target), ("LatestUI", target)]),
+        ):
+            with self.subTest(selections=selections):
+                self.arguments.unlink(missing_ok=True)
+                result = self.run_script("test.sh", "--all", *selections)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self.invocations()
+                self.assertEqual(len(calls), len(expected))
+                for call, (plan, selection) in zip(calls, expected):
+                    self.assertIn(plan, call)
+                    self.assertEqual([arg for arg in call if arg.startswith("-only-testing:")], [selection])
+
+    def test_conflicting_modes_fail_in_either_order_before_commands(self):
+        for pair in itertools.permutations(["--integration", "--ui", "--all", "--background"], 2):
+            with self.subTest(pair=pair):
+                result = self.run_script("test.sh", *pair)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(self.calls.exists())
+
+    def test_ui_routing_follows_the_hosted_target_in_the_plan(self):
+        path = self.root / "Tests/LatestUI.xctestplan"
+        plan = json.loads(path.read_text())
+        hosted = plan["testTargets"][0]
+        hosted["selectedTests"].append("NewWindowTest")
+        plan["testTargets"].insert(0, {"target": {"name": "Other"}, "selectedTests": []})
+        path.write_text(json.dumps(plan))
+        result = self.run_script("test.sh", "--all", "-only-testing:Latest Tests/NewWindowTest/testOpen")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lane.read_text().splitlines(), ["1:1"])
+        self.assertIn("LatestUI", self.invocations()[0])
 
     def test_incompatible_or_unknown_target_selection_fails_before_commands(self):
         for arguments in (("-only-testing:Latest Tests/Example",),
                           ("-skip-testing:Latest Tests/Example",),
                           ("--ui", "-only-testing:Latest Unit Tests/Example"),
+                          ("--background", "-only-testing:Latest Tests/SidebarInteractionTest"),
+                          ("--integration", "-only-testing:Latest Tests/SidebarInteractionTest"),
+                          ("--ui", "-only-testing:Latest Tests/UpdateQueueTest"),
                           ("-only-testing:Unknown/Example",)):
             with self.subTest(arguments=arguments):
                 result = self.run_script("test.sh", *arguments)

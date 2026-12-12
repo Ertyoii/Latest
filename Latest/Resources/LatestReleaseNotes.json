@@ -43,5 +43,6 @@
   "0.99": "Latest Dev 0.99\n\n• Shows your last known app list on launch so you can search, select, and open apps while folders are scanned.\n• Keeps apps in a predictable order as update results arrive.\n• Checks Homebrew catalog entries alongside App Store and Sparkle updates, and avoids repeating App Store requests after a connection failure.",
   "0.100": "Latest Dev 0.100\n\n• App Store updates now show downloaded bytes and the current install phase, with smoother progress rings.\n• Keeps the App Store listing in place while an update is installed, preventing a temporary switch to Homebrew notes and an extra Update button.",
   "0.101": "Latest Dev 0.101\n\n• Loads large release notes faster and avoids showing notes for the wrong version.\n• Skips a redundant app list refresh when a scan finishes.\n• Fixes Homebrew update checks after cached catalog data is cleared.",
-  "0.102": "Latest Dev 0.102\n\n• Latest now requests Mac App Store updates using Apple’s offer for the selected app and version. If no matching offer is available, Latest uses the existing redownload method."
+  "0.102": "Latest Dev 0.102\n\n• Latest now requests Mac App Store updates using Apple’s offer for the selected app and version. If no matching offer is available, Latest uses the existing redownload method.",
+  "0.103": "Latest Dev 0.103\n\n• Latest now requires macOS 27 or later.\n• Developers can run unit and integration tests together in the background without interrupting work on the Mac."
 }

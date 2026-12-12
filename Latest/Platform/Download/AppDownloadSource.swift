@@ -96,15 +96,11 @@ struct AppDownloadRelease: Sendable {
     self.url = url
   }
 
-  static var platform: String {
-    let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-    let name = major >= 27 ? "golden_gate" : "tahoe"
-    #if arch(arm64)
-      return "arm64_" + name
-    #else
-      return name
-    #endif
-  }
+  #if arch(arm64)
+    static let platform = "arm64_golden_gate"
+  #else
+    static let platform = "golden_gate"
+  #endif
 
   private static func isSafeAppPath(_ path: String) -> Bool {
     !path.hasPrefix("/") && !path.split(separator: "/").contains("..")

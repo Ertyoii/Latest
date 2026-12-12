@@ -17,13 +17,6 @@ private let appStoreUpdateLogger = Logger(
 /// Public boundary for App Store updates backed by private Apple frameworks.
 enum AppStoreUpdater {
 
-  /// Verifies whether the app can prepare App Store updates.
-  static func prepareForUpdates() async throws {
-    if AppStoreUpdateOperation.requiresManualInstallation {
-      try await InstallHelper.prepareForUpdates()
-    }
-  }
-
   /// Enqueues an App Store update operation.
   static func enqueueUpdate(
     for app: App.Bundle, appStoreIdentifier: UInt64, pageURL: URL, targetVersion: String
@@ -71,9 +64,6 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
     super.init(appIdentifier: app.identifier)
   }
 
-  static let requiresManualInstallation = ProcessInfo.processInfo.isOperatingSystemAtLeast(
-    .init(majorVersion: 26, minorVersion: 1, patchVersion: 0))
-
   override func execute() {
     super.execute()
     Task { @MainActor in
@@ -82,7 +72,7 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
         return
       }
       // Approval may have changed while the operation waited in the queue.
-      do { try await AppStoreUpdater.prepareForUpdates() } catch {
+      do { try await InstallHelper.prepareForUpdates() } catch {
         guard !self.isCancelled, !self.isFinished else { return }
         self.preparationFailed(error)
         return
@@ -205,7 +195,6 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
   }
 
   private func preserveArtifacts(for download: SSDownload, snapshot: AppStoreDownloadSnapshot) {
-    guard Self.requiresManualInstallation else { return }
     // CommerceKit may supply an opaque per-download folder. Use the matching
     // asset's exact package when present, otherwise use its item-ID folder.
     let asset = download.primaryAsset

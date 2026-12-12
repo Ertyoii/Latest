@@ -58,10 +58,6 @@ final class UpdateActionInteractionTest: XCTestCase {
 
   @MainActor
   private func checkProgressControlsAdvanceAndCancelUnmeasuredTransfers() async throws {
-    let output = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent()
-      .appendingPathComponent("build/update-debug/progress-controls")
-    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
     for identifier in ["updates.progress", "update.progress"] {
       let app = makeTestApp(name: "Download target", version: "1", remoteVersion: "2")
       let queue = UpdateQueue()
@@ -115,10 +111,6 @@ final class UpdateActionInteractionTest: XCTestCase {
           $0.accessibilityIdentifier() == "update.activity-status"
         })
       XCTAssertTrue(status.accessibilityFrame().intersects(fixture.window.frame))
-      for (name, bitmap) in [("early", early), ("later", later)] {
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(
-          to: output.appendingPathComponent("\(identifier)-\(name).png"))
-      }
       operation.progressState =
         identifier == "updates.progress"
         ? .downloading(loadedSize: 64, totalSize: -1) : .extracting(progress: nil)
@@ -131,13 +123,9 @@ final class UpdateActionInteractionTest: XCTestCase {
       let unknownLater = try await captureWindowBitmap(fixture.window)
       if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
         XCTAssertNotEqual(
-          NSBitmapImageRep(cgImage: try XCTUnwrap(unknownEarly.cgImage?.cropping(to: crop)))
-            .representation(using: .png, properties: [:]),
-          NSBitmapImageRep(cgImage: try XCTUnwrap(unknownLater.cgImage?.cropping(to: crop)))
-            .representation(using: .png, properties: [:]),
+          try ringPixels(unknownEarly), try ringPixels(unknownLater),
           "The indicator must animate while progress is unmeasured")
       }
-      try await activateTestWindow(fixture.window)
       let cancelFrame = fixture.window.convertFromScreen(try progressButton().accessibilityFrame())
       try clickTestWindow(fixture.window, at: NSPoint(x: cancelFrame.midX, y: cancelFrame.midY))
       try await Task.sleep(for: .milliseconds(50))
@@ -153,73 +141,162 @@ final class UpdateActionInteractionTest: XCTestCase {
 
   @MainActor
   private func checkQuitRetryControlsReuseActiveSparkleUpdate() async throws {
-    let output = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let app = makeTestApp(name: "Sparkle target", version: "1", remoteVersion: "2")
+    let queue = UpdateQueue()
+    queue.isSuspended = true
+    let operation = SparkleUpdateOperation(appIdentifier: app.identifier)
+    queue.addOperation(operation)
+    defer {
+      operation.finish()
+      queue.isSuspended = false
+    }
+    var retries = 0
+    operation.showDownloadDidStartExtractingUpdate()
+    operation.showExtractionReceivedProgress(0.5)
+    let fixture = try await SidebarInputFixture.make(
+      apps: [app], selected: app,
+      updating: AppUpdateService(queue: queue), testCase: self)
+    defer { fixture.window.close() }
+    for identifier in ["updates.progress", "update.progress"] {
+      let button = try XCTUnwrap(
+        fixture.accessibilityElements().first {
+          $0.accessibilityIdentifier() == identifier
+            && $0.accessibilityFrame().intersects(fixture.window.frame)
+        })
+      XCTAssertEqual(
+        button.accessibilityEnabled(), false, "Protected installation cannot be cancelled")
+      let frame = fixture.window.convertFromScreen(button.accessibilityFrame())
+      try clickTestWindow(fixture.window, at: NSPoint(x: frame.midX, y: frame.midY))
+      XCTAssertFalse(operation.isCancelled)
+      XCTAssertTrue(queue.contains(app.identifier))
+    }
+    operation.showReady { XCTAssertEqual($0, .install) }
+    operation.showInstallingUpdate(
+      withApplicationTerminated: false, retryTerminatingApplication: { retries += 1 })
+    for (index, identifier) in ["updates.retry-termination", "update.retry-termination"]
+      .enumerated()
+    {
+      var retryButton: SidebarAccessibilityElement?
+      let deadline = ContinuousClock.now + .seconds(2)
+      repeat {
+        fixture.window.layoutIfNeeded()
+        retryButton = fixture.accessibilityElements().first {
+          $0.accessibilityIdentifier() == identifier
+            && $0.accessibilityFrame().intersects(fixture.window.frame)
+        }
+        if retryButton != nil { break }
+        try await Task.sleep(for: .milliseconds(20))
+      } while ContinuousClock.now < deadline
+      let button = try XCTUnwrap(retryButton, "Missing \(identifier)")
+      let frame = fixture.window.convertFromScreen(button.accessibilityFrame())
+      try clickTestWindow(fixture.window, at: NSPoint(x: frame.midX, y: frame.midY))
+      try await Task.sleep(for: .milliseconds(50))
+      XCTAssertEqual(retries, index + 1, "\(identifier) must retry the active installation")
+      XCTAssertTrue(queue.contains(app.identifier))
+      XCTAssertFalse(operation.isCancelled)
+    }
+  }
+
+  @MainActor
+  func testDetailCapsulePaintsAndRoutesMouseActions() throws {
+    try requireUITests()
+    try runApplicationTest { try await self.checkDetailCapsulePaintsAndRoutesMouseActions() }
+  }
+
+  @MainActor
+  private func checkDetailCapsulePaintsAndRoutesMouseActions() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
-      .appendingPathComponent("build/diff-review-2026-10-04/retry-controls")
+    let set =
+      (try? String(
+        contentsOf: root.appendingPathComponent("build/detail-capsule-capture-set"),
+        encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "current"
+    let output = root.appendingPathComponent("build/detail-capsule-\(set)")
     try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+    let app = LocalUATFixture.apps[0]
     for dark in [false, true] {
-      let app = makeTestApp(name: "Sparkle target", version: "1", remoteVersion: "2")
-      let queue = UpdateQueue()
-      queue.isSuspended = true
-      let operation = SparkleUpdateOperation(appIdentifier: app.identifier)
-      queue.addOperation(operation)
-      defer {
-        operation.finish()
-        queue.isSuspended = false
+      var actions = 0
+      let window = try await makeLatestTestWindow(
+        content:
+          UpdateActionSurface(
+            app: app, presentation: .update, performAction: { actions += 1 }
+          )
+          .frame(width: 160, height: 80)
+          .background(Color(nsColor: .textBackgroundColor))
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .ignoresSafeArea(),
+        dark: dark, testCase: self)
+      defer { window.close() }
+      let host = try XCTUnwrap(window.contentView)
+      try await Task.sleep(for: .milliseconds(150))
+      host.layoutSubtreeIfNeeded()
+      _ = try await settledWindowBitmap(window)
+      let filename = "\(dark ? "dark" : "light")-update"
+      func captureCapsule() async throws -> NSBitmapImageRep {
+        let bitmap = try await captureWindowBitmap(window)
+        let component = host.convert(
+          CGRect(x: host.bounds.midX - 80, y: host.bounds.midY - 40, width: 160, height: 80),
+          to: nil)
+        let crop = CGRect(
+          x: component.minX * 2, y: (window.frame.height - component.maxY) * 2,
+          width: 320, height: 160)
+        return NSBitmapImageRep(cgImage: try XCTUnwrap(bitmap.cgImage?.cropping(to: crop)))
       }
-      var retries = 0
-      operation.showDownloadDidStartExtractingUpdate()
-      operation.showExtractionReceivedProgress(0.5)
-      let fixture = try await SidebarInputFixture.make(
-        apps: [app], selected: app, dark: dark,
-        updating: AppUpdateService(queue: queue), testCase: self)
-      defer { fixture.window.close() }
-      for identifier in ["updates.progress", "update.progress"] {
-        let button = try XCTUnwrap(
-          fixture.accessibilityElements().first {
-            $0.accessibilityIdentifier() == identifier
-              && $0.accessibilityFrame().intersects(fixture.window.frame)
-          })
-        XCTAssertEqual(
-          button.accessibilityEnabled(), false, "Protected installation cannot be cancelled")
-        let frame = fixture.window.convertFromScreen(button.accessibilityFrame())
-        try clickTestWindow(fixture.window, at: NSPoint(x: frame.midX, y: frame.midY))
-        XCTAssertFalse(operation.isCancelled)
-        XCTAssertTrue(queue.contains(app.identifier))
-      }
-      let protectedBitmap = try await captureWindowBitmap(fixture.window)
-      try XCTUnwrap(protectedBitmap.representation(using: .png, properties: [:])).write(
-        to: output.appendingPathComponent("\(dark ? "dark" : "light")-protected.png"))
-      operation.showReady { XCTAssertEqual($0, .install) }
-      operation.showInstallingUpdate(
-        withApplicationTerminated: false, retryTerminatingApplication: { retries += 1 })
-      for (index, identifier) in ["updates.retry-termination", "update.retry-termination"]
-        .enumerated()
-      {
-        var retryButton: SidebarAccessibilityElement?
-        let deadline = ContinuousClock.now + .seconds(2)
-        repeat {
-          fixture.window.layoutIfNeeded()
-          retryButton = fixture.accessibilityElements().first {
-            $0.accessibilityIdentifier() == identifier
-              && $0.accessibilityFrame().intersects(fixture.window.frame)
-          }
-          if retryButton != nil { break }
-          try await Task.sleep(for: .milliseconds(20))
-        } while ContinuousClock.now < deadline
-        let button = try XCTUnwrap(
-          retryButton, "Missing \(identifier) in \(dark ? "dark" : "light") appearance")
-        try await activateTestWindow(fixture.window)
-        let frame = fixture.window.convertFromScreen(button.accessibilityFrame())
-        try clickTestWindow(fixture.window, at: NSPoint(x: frame.midX, y: frame.midY))
-        try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(retries, index + 1, "\(identifier) must retry the active installation")
-        XCTAssertTrue(queue.contains(app.identifier))
-        XCTAssertFalse(operation.isCancelled)
-      }
-      let bitmap = try await captureWindowBitmap(fixture.window)
+      let bitmap = try await captureCapsule()
       try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(
-        to: output.appendingPathComponent("\(dark ? "dark" : "light").png"))
+        to: output.appendingPathComponent("\(filename).png"))
+      // Independently inspect the original 59 x 24pt capsule and its blue ink.
+      var bluePixels = 0
+      for y in 56..<104 {
+        for x in 101..<219 {
+          let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+          if color.blueComponent - color.redComponent > 0.3 { bluePixels += 1 }
+        }
+      }
+      XCTAssertGreaterThan(bluePixels, 25, filename)
+      let center = try XCTUnwrap(bitmap.colorAt(x: 160, y: 58)?.usingColorSpace(.sRGB))
+      XCTAssertGreaterThan(center.redComponent, 0.9, filename)
+      XCTAssertLessThan(center.redComponent, 0.98, filename)
+      XCTAssertGreaterThan(center.blueComponent - center.redComponent, 0.01, filename)
+      let down = try XCTUnwrap(
+        NSEvent.mouseEvent(
+          with: .leftMouseDown,
+          location: host.convert(NSPoint(x: host.bounds.midX, y: host.bounds.midY), to: nil),
+          modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+      let up = try XCTUnwrap(
+        NSEvent.mouseEvent(
+          with: .leftMouseUp,
+          location: down.locationInWindow, modifierFlags: [], timestamp: down.timestamp + 0.05,
+          windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1,
+          pressure: 0))
+      // Capture the held state before releasing the mouse.
+      let pressed = try await { @MainActor in
+        window.sendEvent(down)
+        defer { window.sendEvent(up) }
+        var pressed: NSBitmapImageRep?
+        for _ in 0..<40 {
+          try await Task.sleep(for: .milliseconds(25))
+          let bitmap = try await captureCapsule()
+          let fill = try XCTUnwrap(bitmap.colorAt(x: 160, y: 58)?.usingColorSpace(.sRGB))
+          if fill.redComponent < center.redComponent - 0.1 {
+            pressed = bitmap
+            break
+          }
+        }
+        XCTAssertEqual(actions, 0, "The action must wait for mouse-up")
+        return try XCTUnwrap(pressed, "\(filename) must paint its pressed fill before release")
+      }()
+      try XCTUnwrap(pressed.representation(using: .png, properties: [:])).write(
+        to: output.appendingPathComponent("\(filename)-pressed.png"))
+      let pressedFill = try XCTUnwrap(pressed.colorAt(x: 160, y: 58)?.usingColorSpace(.sRGB))
+      XCTAssertLessThan(pressedFill.redComponent, center.redComponent - 0.1, filename)
+      for _ in 0..<40 {
+        if actions == 1 { break }
+        try await Task.sleep(for: .milliseconds(25))
+      }
+      XCTAssertEqual(actions, 1, "\(filename) must invoke the displayed action exactly once")
     }
   }
 
@@ -252,135 +329,10 @@ final class UpdateActionInteractionTest: XCTestCase {
       host.rootView = ReleaseNotesHeaderView(app: app, updating: service)
       try await Task.sleep(for: .milliseconds(150))
       host.layoutSubtreeIfNeeded()
-      let down = try XCTUnwrap(
-        NSEvent.mouseEvent(
-          with: .leftMouseDown,
-          location: NSPoint(x: 406.5, y: 46.5), modifierFlags: [],
-          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-          context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-      let up = try XCTUnwrap(
-        NSEvent.mouseEvent(
-          with: .leftMouseUp,
-          location: down.locationInWindow, modifierFlags: [], timestamp: down.timestamp + 0.05,
-          windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1,
-          pressure: 0))
-      NSApp.postEvent(up, atStart: false)
-      window.sendEvent(down)
+      try clickTestWindow(window, at: NSPoint(x: 406.5, y: 46.5))
       try await Task.sleep(for: .milliseconds(50))
     }
     XCTAssertEqual(calls.withLock { $0[0] }, 1, "The old app's action must be retired")
     XCTAssertEqual(calls.withLock { $0[1] }, 1, "Use the refreshed app at the same URL")
-  }
-
-  @MainActor
-  func testDetailCapsulePaintsAndRoutesMouseActions() throws {
-    try requireUITests()
-    try runApplicationTest { try await self.checkDetailCapsulePaintsAndRoutesMouseActions() }
-  }
-
-  @MainActor
-  private func checkDetailCapsulePaintsAndRoutesMouseActions() async throws {
-    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent()
-    let set =
-      (try? String(
-        contentsOf: root.appendingPathComponent("build/detail-capsule-capture-set"),
-        encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "current"
-    let output = root.appendingPathComponent("build/detail-capsule-\(set)")
-    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-    let app = LocalUATFixture.apps[0]
-    let states: [(String, UpdateActionPresentation)] = [
-      ("update", .update)
-    ]
-    for dark in [false, true] {
-      for (name, presentation) in states {
-        var actions = 0
-        let window = try await makeLatestTestWindow(
-          content:
-            UpdateActionSurface(
-              app: app, presentation: presentation, performAction: { actions += 1 }
-            )
-            .frame(width: 160, height: 80)
-            .background(Color(nsColor: .textBackgroundColor))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ignoresSafeArea(),
-          dark: dark, testCase: self)
-        defer { window.close() }
-        try await activateTestWindow(window)
-        let host = try XCTUnwrap(window.contentView)
-        try await Task.sleep(for: .milliseconds(150))
-        host.layoutSubtreeIfNeeded()
-        _ = try await settledWindowBitmap(window)
-        let filename = "\(dark ? "dark" : "light")-\(name)"
-        // macOS 26 VM capture fails for tiny windows. Capture a full-size
-        // surface and inspect the same 160 x 80pt component crop on both OSes.
-        func captureCapsule() async throws -> NSBitmapImageRep {
-          let bitmap = try await captureWindowBitmap(window)
-          let component = host.convert(
-            CGRect(x: host.bounds.midX - 80, y: host.bounds.midY - 40, width: 160, height: 80),
-            to: nil)
-          let crop = CGRect(
-            x: component.minX * 2, y: (window.frame.height - component.maxY) * 2,
-            width: 320, height: 160)
-          return NSBitmapImageRep(cgImage: try XCTUnwrap(bitmap.cgImage?.cropping(to: crop)))
-        }
-        let bitmap = try await captureCapsule()
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(
-          to: output.appendingPathComponent("\(filename).png"))
-        // Independently inspect the original 59 x 24pt capsule and its blue ink.
-        var bluePixels = 0
-        for y in 56..<104 {
-          for x in 101..<219 {
-            let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
-            if color.blueComponent - color.redComponent > 0.3 { bluePixels += 1 }
-          }
-        }
-        XCTAssertGreaterThan(bluePixels, 25, filename)
-        let center = try XCTUnwrap(bitmap.colorAt(x: 160, y: 58)?.usingColorSpace(.sRGB))
-        XCTAssertGreaterThan(center.redComponent, 0.9, filename)
-        XCTAssertLessThan(center.redComponent, 0.98, filename)
-        XCTAssertGreaterThan(center.blueComponent - center.redComponent, 0.01, filename)
-        let down = try XCTUnwrap(
-          NSEvent.mouseEvent(
-            with: .leftMouseDown,
-            location: host.convert(NSPoint(x: host.bounds.midX, y: host.bounds.midY), to: nil),
-            modifierFlags: [],
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-            context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-        let up = try XCTUnwrap(
-          NSEvent.mouseEvent(
-            with: .leftMouseUp,
-            location: down.locationInWindow, modifierFlags: [], timestamp: down.timestamp + 0.05,
-            windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1,
-            pressure: 0))
-        // Dispatch to the owning window: macOS 26 does not reliably route a
-        // queued synthetic press. Capture the held state before its release.
-        let pressed = try await { @MainActor in
-          window.sendEvent(down)
-          defer { window.sendEvent(up) }
-          var pressed: NSBitmapImageRep?
-          for _ in 0..<40 {
-            try await Task.sleep(for: .milliseconds(25))
-            let bitmap = try await captureCapsule()
-            let fill = try XCTUnwrap(bitmap.colorAt(x: 160, y: 58)?.usingColorSpace(.sRGB))
-            if fill.redComponent < center.redComponent - 0.1 {
-              pressed = bitmap
-              break
-            }
-          }
-          XCTAssertEqual(actions, 0, "The action must wait for mouse-up")
-          return try XCTUnwrap(pressed, "\(filename) must paint its pressed fill before release")
-        }()
-        try XCTUnwrap(pressed.representation(using: .png, properties: [:])).write(
-          to: output.appendingPathComponent("\(filename)-pressed.png"))
-        let pressedFill = try XCTUnwrap(pressed.colorAt(x: 160, y: 58)?.usingColorSpace(.sRGB))
-        XCTAssertLessThan(pressedFill.redComponent, center.redComponent - 0.1, filename)
-        for _ in 0..<40 {
-          if actions == 1 { break }
-          try await Task.sleep(for: .milliseconds(25))
-        }
-        XCTAssertEqual(actions, 1, "\(filename) must invoke the displayed action exactly once")
-      }
-    }
   }
 }

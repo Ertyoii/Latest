@@ -15,10 +15,8 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 
     steps:
       - name: Check out repository
@@ -27,18 +25,18 @@ jobs:
           # The app's build-number phase counts commits in Git history.
           fetch-depth: 0
 
-      - name: Prepare tools and visual diagnostics
+      - name: Prepare tools
         run: |
           command -v rg >/dev/null || brew install ripgrep
           xcodebuild -version
           swift --version
-          mkdir -p build/visual-diagnostics
+          mkdir -p build
 
       - name: Cache pinned package downloads
         uses: actions/cache@v6
         with:
           path: build/DerivedData/SourcePackages
-          key: packages-${{ runner.os }}-${{ runner.arch }}-xcode26.6-${{ hashFiles('Latest.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          key: packages-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('Latest.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
       - name: Cache pinned SwiftLint
         uses: actions/cache@v6
@@ -62,22 +60,10 @@ jobs:
       - name: Analyze declarations (advisory findings)
         run: ./script/lint.sh --analyze
 
-      - name: Run unhosted unit gates
+      - name: Run unit, integration and UI tests
         run: |
           set -o pipefail
-          ./script/test.sh 2>&1 | tee build/ci-unit-tests.log
-
-      - name: Run background app-hosted integration gates
-        run: |
-          set -o pipefail
-          ./script/test.sh --integration 2>&1 | tee build/ci-integration-tests.log
-
-      - name: Run production UI gates
-        env:
-          TEST_RUNNER_LATEST_VISUAL_OUTPUT_DIRECTORY: ${{ github.workspace }}/build/visual-diagnostics
-        run: |
-          set -o pipefail
-          ./script/test.sh --ui 2>&1 | tee build/ci-ui-tests.log
+          ./script/test.sh --all 2>&1 | tee build/ci-tests.log
 
       - name: Preserve test results and visual diagnostics
         if: always()
@@ -85,11 +71,10 @@ jobs:
         with:
           name: macOS-test-results
           path: |
-            build/ci-*-tests.log
+            build/ci-tests.log
             build/lint*.log
             build/*.xcresult
             build/production-visuals/**/*.png
-            build/visual-diagnostics/*.png
             build/detail-capsule-*/*.png
           if-no-files-found: warn
           retention-days: 14

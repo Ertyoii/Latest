@@ -57,21 +57,10 @@ struct SidebarInputFixture {
 
   func clickProgress(for app: Latest.App) async throws {
     let frame = try contentFrame(for: app)
-    let location = CGPoint(x: frame.minX + 264, y: frame.midY - 10)
-    let down = try XCTUnwrap(
-      NSEvent.mouseEvent(
-        with: .leftMouseDown, location: location, modifierFlags: [],
-        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-        context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-    let up = try XCTUnwrap(
-      NSEvent.mouseEvent(
-        with: .leftMouseUp, location: location, modifierFlags: [],
-        timestamp: down.timestamp + 0.05, windowNumber: window.windowNumber,
-        context: nil, eventNumber: 2, clickCount: 1, pressure: 0))
-    NSApp.postEvent(up, atStart: false)
-    window.sendEvent(down)
+    try clickTestWindow(window, at: CGPoint(x: frame.minX + 264, y: frame.midY - 10))
     try await Task.sleep(for: .milliseconds(50))
   }
+
   let scroll: NSScrollView
 
   init(window: NSWindow, model: UpdatesListViewModel) throws {
@@ -127,22 +116,7 @@ struct SidebarInputFixture {
   }
 
   func accessibilityElements() -> [SidebarAccessibilityElement] {
-    NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
-    var seen = Set<ObjectIdentifier>()
-    var elements: [SidebarAccessibilityElement] = []
-    func visit(_ value: Any) {
-      guard let object = value as? NSObject,
-        seen.insert(ObjectIdentifier(object)).inserted
-      else { return }
-      let element = SidebarAccessibilityElement(object: object)
-      elements.append(element)
-      for child in element.accessibilityChildren() ?? [] { visit(child) }
-      // Hosting views may be ignored AX containers; their native children
-      // still lead to virtual SwiftUI row elements.
-      for child in (value as? NSView)?.subviews ?? [] { visit(child) }
-    }
-    visit(window)
-    return elements
+    SidebarAccessibilityElement.elements(in: window)
   }
 
   func clickSearchClearButton() async throws {
@@ -161,10 +135,6 @@ struct SidebarInputFixture {
     }
     XCTFail("The visible search clear button did not expose its accessibility frame")
     throw CocoaError(.coderInvalidValue)
-  }
-
-  func activate() async throws {
-    try await activateTestWindow(window)
   }
 
   func click(row: Int) throws {
@@ -220,6 +190,26 @@ struct SidebarInputFixture {
 @MainActor
 struct SidebarAccessibilityElement {
   let object: NSObject
+
+  static func elements(in window: NSWindow) -> [SidebarAccessibilityElement] {
+    NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+    var seen = Set<ObjectIdentifier>()
+    var elements: [SidebarAccessibilityElement] = []
+    func visit(_ value: Any) {
+      guard let object = value as? NSObject,
+        seen.insert(ObjectIdentifier(object)).inserted
+      else { return }
+      let element = SidebarAccessibilityElement(object: object)
+      elements.append(element)
+      for child in element.accessibilityChildren() ?? [] { visit(child) }
+      // Hosting views may be ignored AX containers; their native children
+      // still lead to virtual SwiftUI row elements.
+      for child in (value as? NSView)?.subviews ?? [] { visit(child) }
+    }
+    visit(window)
+    return elements
+  }
+
   private func value(_ key: String) -> Any? {
     guard object.responds(to: NSSelectorFromString(key)) else { return nil }
     return object.value(forKey: key)

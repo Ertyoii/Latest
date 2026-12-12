@@ -27,10 +27,6 @@ extension NSView {
     }
     return subviews.lazy.compactMap { $0.descendant(of: type) }.first
   }
-
-  func allDescendants() -> [NSView] {
-    subviews + subviews.flatMap { $0.allDescendants() }
-  }
 }
 
 @MainActor
@@ -47,6 +43,21 @@ func settledWindowBitmap(_ window: NSWindow) async throws -> NSBitmapImageRep {
   }
   throw CocoaError(.coderInvalidValue)
 }
+
+@MainActor
+func waitForWebContent(_ web: WKWebView, containing text: String) async throws {
+  let deadline = Date(timeIntervalSinceNow: 10)
+  while Date() < deadline {
+    if let body = try? await web.evaluateJavaScript("document.body.innerText") as? String,
+      body.contains(text), !web.isLoading
+    {
+      return
+    }
+    try await Task.sleep(for: .milliseconds(50))
+  }
+  XCTFail("WebKit did not render expected content: \(text)")
+}
+
 @MainActor
 func waitForWebPaint(_ web: WKWebView) async throws {
   var ready = false
