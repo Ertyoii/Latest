@@ -12,25 +12,24 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 
 class RunnerArgumentsTest(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.script = self.root / "script"
-        self.script.mkdir()
-        (self.script / "tests").mkdir()
-        (self.root / "Tests").mkdir()
-        shutil.copy2(SCRIPTS.parent / "Tests/LatestUI.xctestplan", self.root / "Tests")
-        for name in ("test.sh", "build_and_run.sh"):
-            shutil.copy2(SCRIPTS / name, self.script / name)
-        checker = self.script / "check_structure.sh"
-        checker.write_text("#!/bin/bash\nexit 0\n")
-        checker.chmod(0o755)
-        commands = self.root / "bin"
-        commands.mkdir()
-        self.calls = self.root / "calls"
-        self.arguments = self.root / "arguments"
-        self.lane = self.root / "lane"
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        commands = cls.commands = Path(directory.name)
+        cases = {
+            "Latest Unit Tests": ["VersionParserTest/testBuildNumberParsing()"],
+            "Latest Tests": ["UpdateQueueTest/testFinishedUpdateOperationIsRemovedFromLookupIndex()",
+                             "SidebarInteractionTest/testSelection()", "NewWindowTest/testOpen()"],
+        }
+        report = {"testNodes": [
+            {"nodeType": "Unit test bundle", "name": target,
+             "children": [{"nodeType": "Test Case", "nodeIdentifier": case} for case in methods]}
+            for target, methods in cases.items()
+        ]}
+        result_tool = commands / "xcrun"
+        result_tool.write_text(f"#!/bin/bash\necho '{json.dumps(report)}'\n")
+        result_tool.chmod(0o755)
         for name in ("xcodebuild", "pkill", "rm", "mkdir"):
             command = commands / name
             body = '#!/bin/bash\nprintf "%s\\n" "$0" >> "$CALLS"\n'
@@ -40,7 +39,25 @@ class RunnerArgumentsTest(unittest.TestCase):
                          'printf "%s:%s\\n" "$TEST_RUNNER_LATEST_UI_TESTS" "$LATEST_UI_TESTS" >> "$LANE"\n')
             command.write_text(body)
             command.chmod(0o755)
-        self.environment = dict(os.environ, PATH=str(commands) + ":" + os.environ["PATH"],
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.script = self.root / "script"
+        self.script.mkdir()
+        (self.script / "tests").mkdir()
+        (self.root / "Tests").mkdir()
+        shutil.copy2(SCRIPTS.parent / "Tests/LatestUI.xctestplan", self.root / "Tests")
+        for name in ("test.sh", "build_and_run.sh", "check_test_selection.py"):
+            shutil.copy2(SCRIPTS / name, self.script / name)
+        checker = self.script / "check_structure.sh"
+        checker.write_text("#!/bin/bash\nexit 0\n")
+        checker.chmod(0o755)
+        self.calls = self.root / "calls"
+        self.arguments = self.root / "arguments"
+        self.lane = self.root / "lane"
+        self.environment = dict(os.environ, PATH=str(self.commands) + ":" + os.environ["PATH"],
                                 CALLS=str(self.calls), ARGUMENTS=str(self.arguments),
                                 LANE=str(self.lane), LATEST_UI_TESTS="1", TEST_RUNNER_LATEST_UI_TESTS="1")
 
@@ -138,6 +155,14 @@ class RunnerArgumentsTest(unittest.TestCase):
                 result = self.run_script("test.sh", *pair)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse(self.calls.exists())
+
+    def test_one_valid_filter_does_not_hide_other_missing_tests(self):
+        valid = "-only-testing:Latest Tests/UpdateQueueTest"
+        for missing in ("Latest Tests/VersionParserTest", "Latest Tests/UpdateQueueTest/testTypo"):
+            with self.subTest(missing=missing):
+                result = self.run_script("test.sh", "--background", valid, "-only-testing:" + missing)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(missing, result.stderr)
 
     def test_ui_routing_follows_the_hosted_target_in_the_plan(self):
         path = self.root / "Tests/LatestUI.xctestplan"

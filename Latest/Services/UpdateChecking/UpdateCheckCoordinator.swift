@@ -33,8 +33,8 @@ protocol UpdateCheckProgressReporting: AnyObject {
     generation: Int
   )
 
-  /// Indicates that a single app has been checked.
-  func updateChecker(_ updateChecker: UpdateCheckCoordinator, didCheckApp: App)
+  /// All results accepted since the main actor last reported progress.
+  func updateChecker(_ updateChecker: UpdateCheckCoordinator, didCheckApps: [App], generation: Int)
 
   /// Called after the update checker finished checking for updates.
   func updateCheckerDidFinishCheckingForUpdates(
@@ -54,7 +54,7 @@ protocol UpdateCheckCoordinating: AnyObject {
 
 /// UpdateCheckCoordinator handles the logic for checking for updates.
 /// Update sources are registered in `availableCheckers`.
-class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
+final class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
   typealias Check = @Sendable (App.Bundle, UpdateRepository?) async throws -> App.Update
 
   /// The object holding the apps found by the checker.
@@ -95,13 +95,13 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
   // MARK: - Update Checking
 
   /// Whether the checker is currently waiting for the initial update check.
-  private var waitForInitialCheck = true
+  @MainActor private var waitForInitialCheck = true
 
   /// The delegate for the progress of the entire update checking progress
-  weak var progressDelegate: UpdateCheckProgressReporting?
+  @MainActor weak var progressDelegate: UpdateCheckProgressReporting?
 
   /// The library containing all bundles loaded from disk.
-  private lazy var library: AppLibrary = {
+  @MainActor private lazy var library: AppLibrary = {
     AppLibrary(
       cache: .live, previewHandler: { [weak self] in self?.showDiscoveredPreview($0) },
       handler: { [weak self] in self?.updateDiscoveredBundles($0) })
@@ -112,8 +112,8 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
   func showDiscoveredPreview(_ bundles: [App.Bundle]) {
     updateCheckSchedulingLock.withLock {
       guard !hasDiscoveredApps else { return }
-      dataStore.beginUpdateCheck(generation: updateCheckGeneration.currentOrBegin())
-      dataStore.set(appBundles: Set(bundles))
+      dataStore.set(
+        appBundles: Set(bundles), checkingGeneration: updateCheckGeneration.currentOrBegin())
     }
   }
 
@@ -126,8 +126,7 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
       }
       hasDiscoveredApps = true
       // Invalidate before replacing the store so late results cannot restore removed apps.
-      let generation = beginUpdateCheckGeneration()
-      dataStore.set(appBundles: bundles)
+      let generation = beginUpdateCheckGeneration(replacing: bundles)
       scheduleUpdateCheck(on: Array(bundles), generation: generation, isFullScan: true)
     }
   }
@@ -145,16 +144,16 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
   private static let availableCheckers: [CheckerDefinition] = [
     CheckerDefinition(
       source: .appStore,
-      check: { bundle, _ in try await AppStoreUpdateCheckerOperation(with: bundle).check() }
+      check: { bundle, _ in try await AppStoreUpdateChecker(with: bundle).check() }
     ),
     CheckerDefinition(
       source: .sparkle,
-      check: { bundle, _ in try await SparkleUpdateCheckerOperation(with: bundle).check() }
+      check: { bundle, _ in try await SparkleUpdateChecker.check(bundle) }
     ),
     CheckerDefinition(
       source: .none,
       check: { bundle, repository in
-        try await HomebrewCheckerOperation(with: bundle, repository: repository).check()
+        try await HomebrewUpdateChecker(with: bundle, repository: repository).check()
       }
     ),
   ]
@@ -179,7 +178,7 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
     invalidateActiveUpdateCheck()
     Task { [weak self] in
       if hardRefresh {
-        await AppStoreUpdateCheckerOperation.invalidateLookupCache()
+        await AppStoreUpdateChecker.invalidateLookupCache()
       }
       guard let self else { return }
 
@@ -197,11 +196,15 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
   }
 
   /// Called while holding the scheduling lock.
-  private func beginUpdateCheckGeneration() -> Int {
+  private func beginUpdateCheckGeneration(replacing bundles: Set<App.Bundle>? = nil) -> Int {
     let generation = updateCheckGeneration.begin()
-    dataStore.beginUpdateCheck(generation: generation)
     activeUpdateCheckTasks.values.forEach { $0.cancel() }
     activeUpdateCheckTasks.removeAll(keepingCapacity: true)
+    if let bundles {
+      dataStore.set(appBundles: bundles, checkingGeneration: generation)
+    } else {
+      dataStore.beginUpdateCheck(generation: generation)
+    }
     return generation
   }
 
@@ -209,18 +212,13 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
   private func scheduleUpdateCheck(
     on bundles: [App.Bundle], generation: Int, isFullScan: Bool = false
   ) {
-    let checkableBundles = bundles.filter { Self.checker(for: $0.source) != nil }
-      .sorted { $0.fileURL.path < $1.fileURL.path }
-    updateCheckLogger.info(
-      "Scheduled update check generation \(generation, privacy: .public) for \(bundles.count, privacy: .public) bundles and \(checkableBundles.count, privacy: .public) child tasks"
-    )
-
     let taskID = UUID()
     let task = Task(priority: .userInitiated) { [weak self] in
       guard let self else { return }
       defer { self.removeActiveTask(taskID) }
+      guard !Task.isCancelled else { return }
       await self.performUpdateCheck(
-        on: checkableBundles,
+        on: bundles,
         generation: generation,
         isFullScan: isFullScan
       )
@@ -233,36 +231,48 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
     generation: Int,
     isFullScan: Bool
   ) async {
-    await MainActor.run {
-      guard isFullScan, self.updateCheckGeneration.isCurrent(generation), !Task.isCancelled else {
-        return
+    // Build the deterministic schedule outside the registration lock. Avoid
+    // converting both URLs to paths again on every sorting comparison.
+    let ordered = bundles.compactMap { bundle -> (String, App.Bundle)? in
+      guard Self.checker(for: bundle.source) != nil else { return nil }
+      return (bundle.fileURL.path, bundle)
+    }.sorted { $0.0 < $1.0 }
+    var catalog = [App.Bundle]()
+    var network = [App.Bundle]()
+    for (_, bundle) in ordered {
+      if HomebrewUpdateChecker.usesCatalog(for: bundle) {
+        catalog.append(bundle)
+      } else {
+        network.append(bundle)
       }
-      self.progressDelegate?.updateChecker(
-        self,
-        didStartCheckingApps: bundles.count,
-        generation: generation
-      )
     }
 
-    let clock = ContinuousClock()
-    let start = clock.now
-    let catalog = bundles.filter(HomebrewCheckerOperation.usesCatalog)
-    let network = bundles.filter { !HomebrewCheckerOperation.usesCatalog(for: $0) }
+    let progress = isFullScan ? PendingProgress() : nil
+    if isFullScan {
+      await MainActor.run {
+        guard self.updateCheckGeneration.isCurrent(generation), !Task.isCancelled else { return }
+        self.progressDelegate?.updateChecker(
+          self, didStartCheckingApps: ordered.count, generation: generation)
+      }
+    }
+    guard !Task.isCancelled else { return }
+    let start = ContinuousClock.now
     // Indexed catalog matches share one fetch and need no network slots.
     async let networkCount = checkBatch(
-      network, limit: 6, repository: nil, generation: generation, isFullScan: isFullScan)
-    async let catalogCount = checkCatalogBatch(
-      catalog, generation: generation, isFullScan: isFullScan)
+      network, limit: 6, generation: generation, progress: progress)
+    async let catalogCount = checkBatch(
+      catalog, limit: 1, generation: generation, progress: progress, usesCatalog: true)
     let completed = await networkCount + catalogCount
     guard updateCheckGeneration.isCurrent(generation), !Task.isCancelled else { return }
-    let elapsed = start.duration(to: clock.now)
+    let elapsed = start.duration(to: .now)
     updateCheckLogger.info(
-      "Finished update check generation \(generation, privacy: .public), completed \(completed, privacy: .public) of \(bundles.count, privacy: .public) in \(String(describing: elapsed), privacy: .public)"
+      "Finished update check generation \(generation, privacy: .public), completed \(completed, privacy: .public) of \(ordered.count, privacy: .public) in \(String(describing: elapsed), privacy: .public)"
     )
+    guard let progress else { return }
     await MainActor.run {
-      guard isFullScan, self.updateCheckGeneration.isCurrent(generation), !Task.isCancelled else {
-        return
-      }
+      guard self.updateCheckGeneration.isCurrent(generation), !Task.isCancelled else { return }
+      // The last accept may have queued a main-actor task behind this one.
+      self.report(progress, generation: generation)
       _ = self.updateCheckGeneration.withCurrent(generation) {
         self.dataStore.finishUpdateCheck(generation: generation)
       }
@@ -270,48 +280,55 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
     }
   }
 
-  private func checkCatalogBatch(_ bundles: [App.Bundle], generation: Int, isFullScan: Bool) async
-    -> Int
-  {
-    guard !bundles.isEmpty, !Task.isCancelled else { return 0 }
-    return await checkBatch(
-      bundles, limit: 1, repository: repositoryProvider(), generation: generation,
-      isFullScan: isFullScan)
+  /// Both provider batches feed one buffer per scan. Only an empty-to-nonempty
+  /// transition schedules a main-actor task, including for bursts of cache hits.
+  private final class PendingProgress: Sendable {
+    private let pending = Mutex([App]())
+
+    func append(_ app: App) -> Bool {
+      pending.withLock {
+        $0.append(app)
+        return $0.count == 1
+      }
+    }
+
+    func take() -> [App] {
+      pending.withLock {
+        let batch = $0
+        $0 = []
+        return batch
+      }
+    }
+  }
+
+  @MainActor
+  private func report(_ progress: PendingProgress, generation: Int) {
+    let batch = progress.take()
+    guard !batch.isEmpty, updateCheckGeneration.isCurrent(generation) else { return }
+    progressDelegate?.updateChecker(self, didCheckApps: batch, generation: generation)
   }
 
   private func checkBatch(
-    _ bundles: [App.Bundle], limit: Int, repository: UpdateRepository?, generation: Int,
-    isFullScan: Bool
+    _ bundles: [App.Bundle], limit: Int, generation: Int, progress: PendingProgress?,
+    usesCatalog: Bool = false
   ) async -> Int {
+    guard !bundles.isEmpty, !Task.isCancelled else { return 0 }
+    let repository = usesCatalog ? repositoryProvider() : nil
     let execution = await BoundedUpdateCheckExecutor(maximumConcurrentTasks: limit).run(
       bundles, collectResults: false,
       onCompletion: { [weak self] (result: IndexedUpdateCheckResult<App.Update>) in
-        self?.didCheck(
-          bundles[result.index], result.result, generation: generation, isFullScan: isFullScan)
+        guard let self else { return }
+        let bundle = bundles[result.index]
+        let accepted = self.updateCheckGeneration.withCurrent(generation) {
+          self.dataStore.accept(result.result, for: bundle, afterInstall: progress == nil)
+        }
+        guard let accepted, let app = accepted, let progress, progress.append(app) else { return }
+        Task { @MainActor in self.report(progress, generation: generation) }
       }
     ) { [check] bundle in
       try await check(bundle, repository)
     }
     return execution.metrics.completedCount
-  }
-
-  /// Callback to notify that an app has been updated.
-  private func didCheck(
-    _ bundle: App.Bundle, _ update: Result<App.Update, Error>, generation: Int, isFullScan: Bool
-  ) {
-    guard
-      let accepted = updateCheckGeneration.withCurrent(
-        generation,
-        perform: {
-          self.dataStore.accept(update, for: bundle, afterInstall: !isFullScan)
-        }),
-      let app = accepted, isFullScan
-    else { return }
-
-    Task { @MainActor in
-      guard self.updateCheckGeneration.isCurrent(generation) else { return }
-      self.progressDelegate?.updateChecker(self, didCheckApp: app)
-    }
   }
 
   private func removeActiveTask(_ taskID: UUID) {
@@ -329,25 +346,11 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
     } catch {
       result = .failure(error)
     }
-    let installed = await Task.detached(priority: .userInitiated) {
-      BundleCollector.collectBundle(at: bundle.fileURL)
-    }.value
     // Rebase the existing Store notes and action onto the installed version
     // before the operation releases its progress control.
     let registeredURL = try? result.get()
-    let sameCopy =
-      registeredURL.map { url in
-        if url.standardizedFileURL.path == bundle.fileURL.standardizedFileURL.path { return true }
-        // PackageKit can return different capitalization or a symlink to the selected bundle.
-        let keys: Set<URLResourceKey> = [.fileResourceIdentifierKey]
-        guard
-          let selected = try? bundle.fileURL.resolvingSymlinksInPath().resourceValues(forKeys: keys)
-            .fileResourceIdentifier,
-          let registered = try? url.resolvingSymlinksInPath().resourceValues(forKeys: keys)
-            .fileResourceIdentifier
-        else { return false }
-        return selected.isEqual(registered)
-      } ?? false
+    let (installed, sameCopy) = await Self.installedCopy(
+      at: bundle.fileURL, registeredURL: registeredURL)
     library.finishReplacing(at: bundle.identifier, with: installed, registeredURL: registeredURL) {
       installed in
       guard sameCopy, installed.source == .appStore,
@@ -371,6 +374,25 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
     }
   }
 
+  /// Reconcile even after cancellation. PackageKit may already have replaced
+  /// the selected copy and returned a differently capitalized path or symlink.
+  @concurrent
+  private static func installedCopy(at url: URL, registeredURL: URL?) async -> (App.Bundle?, Bool) {
+    let installed = BundleCollector.collectBundle(at: url)
+    guard let registeredURL else { return (installed, false) }
+    if registeredURL.standardizedFileURL.path == url.standardizedFileURL.path {
+      return (installed, true)
+    }
+    let keys: Set<URLResourceKey> = [.fileResourceIdentifierKey]
+    guard
+      let selected = try? url.resolvingSymlinksInPath().resourceValues(forKeys: keys)
+        .fileResourceIdentifier,
+      let registered = try? registeredURL.resolvingSymlinksInPath().resourceValues(forKeys: keys)
+        .fileResourceIdentifier
+    else { return (installed, false) }
+    return (installed, selected.isEqual(registered))
+  }
+
   private func recheckInstalledBundle(_ bundle: App.Bundle) {
     updateCheckSchedulingLock.withLock {
       guard dataStore.app(at: bundle.identifier) != nil else { return }
@@ -381,7 +403,7 @@ class UpdateCheckCoordinator: UpdateCheckCoordinating, @unchecked Sendable {
 
   private func refreshUpdatedApp(from notification: Notification) {
     // The manual installer already verified and reconciled its registered path.
-    if let store = notification.object as? AppStoreUpdateOperation, store.isCommitting { return }
+    if let store = notification.object as? AppStoreUpdateOperation, store.hasBegunCommit { return }
     guard
       let appIdentifier = notification.userInfo?[UpdateOperation.appIdentifierUserInfoKey]
         as? App.Bundle.Identifier

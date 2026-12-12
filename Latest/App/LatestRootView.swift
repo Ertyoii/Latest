@@ -13,18 +13,13 @@ struct LatestRootView: View {
   let environment: AppEnvironment
 
   @FocusState private var focus: SidebarFocus?
-  @ObservedObject private var updatesViewModel: UpdatesListViewModel
-  init(environment: AppEnvironment) {
-    self.environment = environment
-    _updatesViewModel = ObservedObject(wrappedValue: environment.updatesListViewModel)
-  }
+  private var updatesViewModel: UpdatesListViewModel { environment.updatesListViewModel }
 
   var body: some View {
     HStack(spacing: 0) {
       UpdatesSidebarView(
         viewModel: updatesViewModel,
-        searchFocusController: environment.searchFocusController,
-        showsSupportStatusOverride: updatesViewModel.showsSupportStatus
+        searchFocusController: environment.searchFocusController
       )
       .frame(width: VisualMetrics.sidebarIdealWidth)
       .frame(maxHeight: .infinity)
@@ -32,17 +27,14 @@ struct LatestRootView: View {
         Divider().ignoresSafeArea(.container, edges: .top)
       }
 
-      ReleaseNotesDetailView(
-        updatesViewModel: updatesViewModel,
-        showsSupportStatus: updatesViewModel.showsSupportStatus
-      )
-      .frame(minWidth: VisualMetrics.detailMinWidth)
-      .overlay(alignment: .top) {
-        Rectangle()
-          .fill(Color(nsColor: .separatorColor))
-          .frame(height: 1)
-          .allowsHitTesting(false)
-      }
+      ReleaseNotesDetailView(updatesViewModel: updatesViewModel)
+        .frame(minWidth: VisualMetrics.detailMinWidth)
+        .overlay(alignment: .top) {
+          Rectangle()
+            .fill(Color(nsColor: .separatorColor))
+            .frame(height: 1)
+            .allowsHitTesting(false)
+        }
     }
     .environment(\.windowFocus, $focus)
     .background {

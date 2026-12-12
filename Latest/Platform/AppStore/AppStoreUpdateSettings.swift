@@ -1,5 +1,5 @@
 //
-//  AppStoreUpdateCheckerOperation.swift
+//  AppStoreUpdateSettings.swift
 //  Latest
 //
 //  Created by Max Langer on 03.10.19.

@@ -11,7 +11,7 @@
 import SwiftUI
 
 struct SettingsRootView: View {
-  @ObservedObject private var viewModel: SettingsViewModel
+  @Bindable private var viewModel: SettingsViewModel
 
   init(viewModel: SettingsViewModel = SettingsViewModel()) {
     self.viewModel = viewModel

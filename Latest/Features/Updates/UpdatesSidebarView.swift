@@ -12,24 +12,13 @@ import AppKit
 import SwiftUI
 
 struct UpdatesSidebarView: View {
-  @ObservedObject var viewModel: UpdatesListViewModel
-  @ObservedObject var searchFocusController: SearchFocusController
-  let showsSupportStatusOverride: Bool?
+  let viewModel: UpdatesListViewModel
+  let searchFocusController: SearchFocusController
   @FocusState private var focus: SidebarFocus?
   @Environment(\.windowFocus) private var windowFocus
   @State private var previousFocus = SidebarFocus.list
 
   private var activeFocus: FocusState<SidebarFocus?>.Binding { windowFocus ?? $focus }
-
-  init(
-    viewModel: UpdatesListViewModel,
-    searchFocusController: SearchFocusController,
-    showsSupportStatusOverride: Bool? = nil
-  ) {
-    self.viewModel = viewModel
-    self.searchFocusController = searchFocusController
-    self.showsSupportStatusOverride = showsSupportStatusOverride
-  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -40,9 +29,7 @@ struct UpdatesSidebarView: View {
       // Keep the glass shadow above the scrolling content so the first
       // opaque section header does not cut it off at the search/list seam.
       .zIndex(1)
-      UpdatesScrollList(
-        viewModel: viewModel, showsSupportStatusOverride: showsSupportStatusOverride,
-        focus: activeFocus)
+      UpdatesScrollList(viewModel: viewModel, focus: activeFocus)
     }
     .onChange(of: activeFocus.wrappedValue) { _, new in
       if let new, new != .search { previousFocus = new }
@@ -67,8 +54,8 @@ extension EnvironmentValues {
 }
 
 struct UpdatesSidebarHeaderView: View {
-  @ObservedObject var viewModel: UpdatesListViewModel
-  @ObservedObject var searchFocusController: SearchFocusController
+  let viewModel: UpdatesListViewModel
+  let searchFocusController: SearchFocusController
   let focus: FocusState<SidebarFocus?>.Binding
   let restoreFocus: () -> Void
 

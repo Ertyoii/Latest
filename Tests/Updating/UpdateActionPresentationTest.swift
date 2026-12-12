@@ -79,6 +79,18 @@ final class UpdateActionPresentationTest: XCTestCase {
   }
 
   @MainActor
+  func testInvalidExtractionMeasurementIsIndeterminate() {
+    let app = makeTestApp(name: "Example", version: "1", remoteVersion: "2")
+    for value in [Double.nan, .infinity, -.infinity] {
+      guard
+        case .progress(let fraction, _, false) = UpdateActionPresentation.make(
+          for: app, progressState: .extracting(progress: value, cancellable: false))
+      else { return XCTFail("An unmeasurable extraction is still in progress") }
+      XCTAssertNil(fraction)
+    }
+  }
+
+  @MainActor
   func testUnknownDownloadSizeKeepsProgressIndeterminateAndCancellationPolicy() {
     let app = makeTestApp(name: "Example", version: "1", remoteVersion: "2")
     for (loaded, total, cancellable) in [(0, 0, true), (64, -1, true), (128, 0, false)] {

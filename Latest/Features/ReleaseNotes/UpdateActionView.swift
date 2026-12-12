@@ -14,14 +14,13 @@ import SwiftUI
 
 @MainActor
 final class UpdateActionViewModel: ObservableObject {
-  struct PresentedError: Identifiable {
-    let id = UUID()
-    let description: String
-  }
-
   let app: App
   @Published private(set) var presentation: UpdateActionPresentation
-  @Published var presentedError: PresentedError?
+  @Published private(set) var presentedError: String?
+  var isPresentingError: Bool {
+    get { presentedError != nil }
+    set { if !newValue { presentedError = nil } }
+  }
 
   private var observationTask: Task<Void, Never>?
   private let workspace: any ApplicationWorkspace
@@ -65,7 +64,7 @@ final class UpdateActionViewModel: ObservableObject {
     case .retryTermination:
       updating.retryTermination(app)
     case .failed(let description):
-      presentedError = PresentedError(description: description)
+      presentedError = description
     case .waiting:
       break
     }
@@ -87,23 +86,23 @@ struct UpdateActionView: View {
       presentation: viewModel.presentation,
       performAction: viewModel.performAction, openAppStore: viewModel.openAppStore
     )
-    .alert(item: $viewModel.presentedError) { error in
-      Alert(
-        title: Text(
-          String.localizedStringWithFormat(
-            NSLocalizedString(
-              "UpdateErrorAlertTitle",
-              comment: "Title of alert stating that an app update failed"
-            ),
-            viewModel.app.name
-          )),
-        message: Text(error.description),
-        primaryButton: .default(Text(NSLocalizedString("RetryAction", comment: "Retry update"))) {
-          viewModel.retry()
-        },
-        secondaryButton: .cancel()
-      )
+    .alert(
+      errorTitle, isPresented: $viewModel.isPresentingError, presenting: viewModel.presentedError
+    ) { _ in
+      Button(NSLocalizedString("RetryAction", comment: "Retry update"), action: viewModel.retry)
+        .keyboardShortcut(.defaultAction)
+      Button(role: .cancel) {}
+    } message: { description in
+      Text(verbatim: description)
     }
+  }
+
+  private var errorTitle: String {
+    guard viewModel.isPresentingError else { return "" }
+    return String.localizedStringWithFormat(
+      NSLocalizedString(
+        "UpdateErrorAlertTitle", comment: "Title of alert stating that an app update failed"),
+      viewModel.app.name)
   }
 }
 

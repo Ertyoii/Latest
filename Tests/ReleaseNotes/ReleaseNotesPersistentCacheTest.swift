@@ -13,6 +13,58 @@ import XCTest
 @testable import Latest
 
 final class ReleaseNotesPersistentCacheTest: XCTestCase {
+  func testCacheReadsOnlyBoundedRegularFiles() throws {
+    let manager = FileManager.default
+    let directory = manager.temporaryDirectory.appending(component: UUID().uuidString)
+    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? manager.removeItem(at: directory) }
+    let file = directory.appending(component: "notes")
+    let link = directory.appending(component: "link")
+    let pipe = directory.appending(component: "pipe")
+    let payload = Data("notes".utf8)
+    try payload.write(to: file)
+    try manager.createSymbolicLink(at: link, withDestinationURL: file)
+    XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+    XCTAssertNil(BoundedFile.read(directory, maximumSize: 1_024))
+    XCTAssertNil(BoundedFile.read(link, maximumSize: 1_024))
+    XCTAssertEqual(BoundedFile.read(link, maximumSize: 1_024, followSymlinks: true), payload)
+    XCTAssertNil(BoundedFile.read(pipe, maximumSize: 1_024))
+    XCTAssertNil(BoundedFile.read(file, maximumSize: -1))
+    XCTAssertNil(BoundedFile.read(file, maximumSize: payload.count - 1))
+    XCTAssertEqual(BoundedFile.read(file, maximumSize: payload.count), payload)
+    try Data().write(to: file)
+    XCTAssertEqual(BoundedFile.read(file, maximumSize: 0), Data())
+  }
+
+  func testCacheFilenamesStillUseLowercaseSHA256() {
+    XCTAssertEqual(
+      SHA256Hex.digest(of: "abc"),
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  }
+
+  func testCachedFreeSpaceIsInvalidatedByAnotherWriterAndDirectoryRemoval() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let payload = makePayload()
+    let size = try PropertyListEncoder().encode(payload).count
+    let cache = ReleaseNotesPersistentCache(
+      directoryURL: directory, maximumEntryCount: 3, maximumStoredBytes: size * 2)
+    let other = ReleaseNotesPersistentCache(directoryURL: directory)
+    await cache.store(payload, forKey: "first")
+    await other.store(payload, forKey: "external")
+    // Force distinct timestamps even on filesystems with coarse clocks.
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date.distantPast], ofItemAtPath: directory.path)
+    await cache.store(payload, forKey: "second")
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 2)
+
+    try FileManager.default.removeItem(at: directory)
+    await cache.store(payload, forKey: "third")
+    let restored = await cache.payload(forKey: "third")
+    XCTAssertEqual(restored?.richTextData, payload.richTextData)
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 1)
+  }
+
   @MainActor
   func testPersistentReleaseNotesCacheRoundTripsRenderedContentAndProvenance() async throws {
     let directoryURL = FileManager.default.temporaryDirectory
@@ -59,7 +111,7 @@ final class ReleaseNotesPersistentCacheTest: XCTestCase {
       await cache.store(makePayload(), forKey: "item-\(index)")
       // Give deterministic ages without depending on filesystem clock resolution.
       let path = directory.appendingPathComponent(
-        ReleaseNotesStableDigest.hex(of: Data("item-\(index)".utf8)) + ".plist")
+        SHA256Hex.digest(of: "item-\(index)") + ".plist")
       try FileManager.default.setAttributes(
         [.modificationDate: Date(timeIntervalSince1970: Double(index))], ofItemAtPath: path.path)
     }
@@ -90,7 +142,7 @@ final class ReleaseNotesPersistentCacheTest: XCTestCase {
     let cache = ReleaseNotesPersistentCache(directoryURL: directory, maximumEntryCount: 1)
     await cache.store(makePayload(), forKey: "locked")
     let file = directory.appendingPathComponent(
-      ReleaseNotesStableDigest.hex(of: Data("locked".utf8)) + ".plist")
+      SHA256Hex.digest(of: "locked") + ".plist")
     defer {
       try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path)
       try? FileManager.default.removeItem(at: directory)
@@ -103,6 +155,41 @@ final class ReleaseNotesPersistentCacheTest: XCTestCase {
     XCTAssertNotNil(locked)
     XCTAssertNil(newer)
     XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 1)
+  }
+
+  func testEvictionTouchesOnlyRegularCacheFilesAndAccountsForOverwrites() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    let folder = directory.appending(component: SHA256Hex.digest(of: "other") + ".plist")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appending(component: "unrelated.plist")
+    try Data([42]).write(to: file)
+    let link = directory.appending(component: SHA256Hex.digest(of: "link") + ".plist")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+    let payload = makePayload()
+    let size = try PropertyListEncoder().encode(payload).count
+    let cache = ReleaseNotesPersistentCache(
+      directoryURL: directory, maximumEntryCount: 2, maximumStoredBytes: 2 * size)
+    for key in ["first", "second", "first", "third"] {
+      await cache.store(payload, forKey: key)
+    }
+    let first = await cache.payload(forKey: "first")
+    let second = await cache.payload(forKey: "second")
+    let third = await cache.payload(forKey: "third")
+    XCTAssertNotNil(first)
+    XCTAssertNil(second)
+    XCTAssertNotNil(third)
+    XCTAssertEqual(try Data(contentsOf: link), Data([42]))
+    XCTAssertTrue(try folder.checkResourceIsReachable())
+  }
+
+  func testFutureDatedPayloadIsNotFreshIndefinitely() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let cache = ReleaseNotesPersistentCache(directoryURL: directory)
+    await cache.store(makePayload(storedAt: .distantFuture), forKey: "future")
+    let loaded = await cache.payload(forKey: "future")
+    XCTAssertNil(loaded)
   }
 
   private func makePayload(storedAt: Date = Date()) -> ReleaseNotesPersistentPayload {

@@ -23,7 +23,7 @@ final class UpdateCheckSchedulingTest: XCTestCase {
         version: Version(versionNumber: "1", buildNumber: nil), name: identifier,
         bundleIdentifier: identifier, fileURL: URL(fileURLWithPath: "/Applications/Test.app"),
         source: .none, modificationDate: .distantPast)
-      XCTAssertEqual(HomebrewCheckerOperation.usesCatalog(for: bundle), usesCatalog)
+      XCTAssertEqual(HomebrewUpdateChecker.usesCatalog(for: bundle), usesCatalog)
     }
   }
 

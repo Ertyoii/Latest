@@ -36,6 +36,9 @@ extension App {
     /// A handler performing the update action of the app.
     let updateAction: Action
 
+    /// Installation and remote metadata are immutable for the lifetime of an update.
+    let updateAvailable: Bool
+
     /// Initializes the update with the given parameters.
     init(
       app: App.Bundle, remoteVersion: Version, minimumOSVersion: OperatingSystemVersion?,
@@ -48,17 +51,9 @@ extension App {
       self.date = date
       self.releaseNotes = releaseNotes
       self.updateAction = updateAction
-    }
-
-    /// Whether an update is available for the given app.
-    var updateAvailable: Bool {
-      var updateAvailable = app.version.comparisonForUpdate(to: remoteVersion) == .older
-
-      if updateAvailable, let minimumOSVersion {
-        updateAvailable = ProcessInfo.processInfo.isOperatingSystemAtLeast(minimumOSVersion)
-      }
-
-      return updateAvailable
+      self.updateAvailable =
+        app.version.comparisonForUpdate(to: remoteVersion) == .older
+        && (minimumOSVersion.map { ProcessInfo.processInfo.isOperatingSystemAtLeast($0) } ?? true)
     }
 
     /// Whether the update is performed using a built in updater.
@@ -77,8 +72,10 @@ extension App {
     func sanitized(for bundle: App.Bundle) -> Update {
       let version = remoteVersion.sanitize(with: bundle.version)
       // Keep the vendor's original representation when normalization preserves precedence.
-      guard version.comparisonForUpdate(to: remoteVersion) != .samePrecedence || app !== bundle
-      else {
+      if app === bundle,
+        version == remoteVersion
+          || version.comparisonForUpdate(to: remoteVersion) == .samePrecedence
+      {
         return self
       }
 

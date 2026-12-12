@@ -7,7 +7,6 @@
 //  Fork contributions © 2026 ertyoii. First committed in this fork 2026-08-29.
 //  Licensed under GPL-3.0; see LICENSE.md.
 
-import Combine
 import Observation
 import Synchronization
 import XCTest
@@ -72,11 +71,147 @@ final class AppDependencyBoundaryTest: XCTestCase {
   func testUpdatesListViewModelDoesNotRebuildSnapshotForDuplicateSearchAction() throws {
     let viewModel = UpdatesListViewModel(settings: try isolatedAppListSettings(for: self))
 
-    XCTAssertEqual(viewModel.snapshotRevision, 0)
     viewModel.setSearchQuery("latest")
-    XCTAssertEqual(viewModel.snapshotRevision, 1)
+    XCTAssertEqual(viewModel.snapshot.filterQuery, "latest")
+    withObservationTracking {
+      _ = viewModel.snapshot
+    } onChange: {
+      XCTFail("Repeating the query must leave the snapshot alone")
+    }
     viewModel.setSearchQuery("latest")
-    XCTAssertEqual(viewModel.snapshotRevision, 1)
+  }
+
+  func testTypingOnlyInvalidatesRowsWhenTheVisibleAppsChange() throws {
+    let settings = try isolatedAppListSettings(for: self)
+    let apps = ["Editor One", "Editor Two"].map { makeTestApp(name: $0, version: "1") }
+    let model = UpdatesListViewModel(
+      snapshot: AppListSnapshot(withApps: apps, filterQuery: nil, settings: settings),
+      settings: settings, appProvider: StubAppProvider(apps: apps),
+      workspace: StubApplicationWorkspace())
+    model.select(apps[0])
+    let changes = Mutex(0)
+    let initial = withObservationTracking {
+      model.visibleRows
+    } onChange: {
+      changes.withLock { $0 += 1 }
+    }
+    withObservationTracking {
+      _ = model.selectedApp
+      _ = model.hasUpdatesAvailable
+      _ = model.showsSupportStatus
+    } onChange: {
+      XCTFail("Typing with the current selection intact must not invalidate details or commands")
+    }
+    for query in ["E", "Ed", "Editor"] {
+      model.setSearchQuery(query)
+      XCTAssertEqual(model.searchQuery, query)
+      XCTAssertTrue(model.visibleRows === initial)
+      XCTAssertEqual(changes.withLock { $0 }, 0)
+    }
+    model.setSearchQuery("Editor One")
+    XCTAssertEqual(changes.withLock { $0 }, 1)
+    XCTAssertEqual(model.visibleRows.sections.first?.apps.map(\.name), ["Editor One"])
+    model.setSearchQuery("")
+    XCTAssertEqual(
+      model.visibleRows.sections.first?.apps.map(\.name), ["Editor One", "Editor Two"])
+  }
+
+  func testSidebarGeometryIncludesHeaderGapsAfterFiltering() throws {
+    let settings = try isolatedAppListSettings(for: self)
+    settings.showIgnoredUpdates = true
+    let apps = [
+      makeTestApp(name: "One", version: "1", remoteVersion: "2"),
+      makeTestApp(name: "Other", version: "1"),
+      makeTestApp(name: "Ignored", version: "1").with(ignoredState: true),
+      makeTestApp(name: "Two", version: "1", remoteVersion: "2"),
+    ]
+    let source = AppListSnapshot(withApps: apps, filterQuery: nil, settings: settings)
+    XCTAssertEqual(source.sections.count, 3)
+    for query in ["", "One", "Other", "o", "missing"] {
+      let snapshot = source.refiltered(with: query)
+      let layout = SidebarLayout(sections: snapshot.sections)
+      var y: CGFloat = 0
+      for (index, entry) in snapshot.entries.enumerated() {
+        if case .section = entry {
+          y += VisualMetrics.sectionHeaderHeight + VisualMetrics.sectionHeaderSpacing
+        } else {
+          let frame = layout.frame(forAppAt: index)
+          XCTAssertEqual(frame.minY, y)
+          XCTAssertEqual(frame.height, VisualMetrics.appRowHeight)
+          y += VisualMetrics.appRowHeight
+        }
+      }
+      XCTAssertEqual(layout.contentHeight, y)
+    }
+  }
+
+  func testRefreshingOneRowDoesNotInvalidateItsSelectionOrAnUnchangedRow() {
+    let app = makeTestApp(name: "Editor", version: "1", remoteVersion: "2")
+    let updated = makeTestApp(name: "Editor", version: "1", remoteVersion: "3")
+    let changed = UpdateRowState(app: app)
+    let other = UpdateRowState(app: makeTestApp(name: "Other", version: "1"))
+    changed.style = .active
+    withObservationTracking {
+      _ = other.app
+      _ = changed.style
+    } onChange: {
+      XCTFail("Unchanged row or selection was invalidated")
+    }
+    let publications = Mutex(0)
+    withObservationTracking {
+      _ = changed.app
+    } onChange: {
+      publications.withLock { $0 += 1 }
+    }
+    changed.refresh(with: app)
+    other.refresh(with: other.app)
+    XCTAssertEqual(publications.withLock { $0 }, 0)
+    changed.refresh(with: updated)
+    XCTAssertEqual(publications.withLock { $0 }, 1)
+    XCTAssertTrue(changed.app === updated)
+    XCTAssertTrue(changed.isSelected)
+  }
+
+  func testDockAndCommandsUseUnfilteredCountsAndSkipRepeatingTheSameBadge() async throws {
+    let (settings, defaults, suite) = try makeSettings()
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = AppDataStore(userDefaults: defaults)
+    let workspace = StubApplicationWorkspace()
+    let external = makeApp(source: .sparkle).bundle
+    let native = makeTestApp(name: "Native", version: "1").bundle
+    func publish(_ bundle: App.Bundle, action: App.Update.Action) {
+      let update = App.Update(
+        app: bundle, remoteVersion: Version(versionNumber: "2", buildNumber: nil),
+        minimumOSVersion: nil, source: bundle.source, date: nil, releaseNotes: nil,
+        updateAction: action)
+      _ = store.set(.success(update), for: bundle)
+      store.publishCurrentApps()
+    }
+    publish(external, action: .external(label: "Website") { _ in })
+    let model = UpdatesListViewModel(settings: settings, appProvider: store, workspace: workspace)
+    model.startObserving()
+    defer { model.stopObserving() }
+    func waitFor(_ ready: () -> Bool) async throws {
+      let deadline = ContinuousClock.now + .seconds(2)
+      while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+      XCTAssertTrue(ready())
+    }
+    try await waitFor { model.snapshot.apps.count == 1 }
+    XCTAssertFalse(model.hasUpdatesAvailable)
+    model.setSearchQuery("No such app")
+    XCTAssertTrue(model.visibleRows.entries.isEmpty)
+    publish(native, action: .builtIn { _ in })
+    try await waitFor { model.hasUpdatesAvailable }
+    XCTAssertEqual(workspace.badgeLabels, ["1", "2"])
+    settings.includeAppsWithLimitedSupport = false
+    try await waitFor { !model.preferences.includeLimited }
+    settings.sortOrder = .name
+    try await waitFor { model.preferences.sortOrder == .name }
+    XCTAssertEqual(workspace.badgeLabels, ["1", "2", "1"])
+    _ = store.set(nil, for: native)
+    store.publishCurrentApps()
+    try await waitFor { !model.hasUpdatesAvailable }
+    XCTAssertEqual(workspace.badgeLabels, ["1", "2", "1", nil])
   }
 
   func testSnapshotUsesInjectedSettingsInsteadOfGlobalPreferences() throws {
@@ -224,12 +359,10 @@ private final class StubAppProvider: AppProviding {
     self.apps = apps
   }
 
+  var updateCounts: AvailableUpdateCounts { AvailableUpdateCounts(apps) }
+
   var updatableApps: [App] {
     apps.filter { $0.updateAvailable && $0.usesBuiltInUpdater && !$0.isIgnored }
-  }
-
-  func countOfAvailableUpdates(where condition: (App) -> Bool) -> Int {
-    apps.filter { $0.updateAvailable && !$0.isIgnored && condition($0) }.count
   }
 
   @MainActor

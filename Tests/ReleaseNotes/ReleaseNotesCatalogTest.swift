@@ -215,6 +215,11 @@ final class ReleaseNotesCatalogTest: XCTestCase {
         from: "provider: generic\nurl: https://updates.example.com"
       )
     )
+    for component in [".", ".."] {
+      XCTAssertNil(
+        ElectronReleaseNotesSource.githubReleaseAPIURL(
+          from: "provider: github\nowner: example\nrepo: \(component)"))
+    }
   }
 
   func testReleaseNotesSourceCatalogUsesBundledElectronUpdaterConfiguration() throws {
@@ -225,7 +230,10 @@ final class ReleaseNotesCatalogTest: XCTestCase {
     let resourcesURL = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
     try FileManager.default.createDirectory(at: resourcesURL, withIntermediateDirectories: true)
     let configuration = "provider: github\nowner: example-org\nrepo: desktop-client\n"
-    try Data(configuration.utf8).write(to: resourcesURL.appendingPathComponent("app-update.yml"))
+    // A malformed first candidate must not block the valid alternative.
+    let pipe = resourcesURL.appending(component: "app-update.yml", directoryHint: .notDirectory)
+    XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+    try Data(configuration.utf8).write(to: resourcesURL.appendingPathComponent("app-update.yaml"))
 
     let bundle = App.Bundle(
       version: Version(versionNumber: "1.0", buildNumber: nil),

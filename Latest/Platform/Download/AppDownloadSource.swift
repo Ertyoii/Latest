@@ -46,11 +46,25 @@ enum AppDownloadSource: Sendable {
     }
     var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData)
     request.timeoutInterval = 30
-    let (data, response) = try await URLSession.shared.data(for: request)
-    guard let response = response as? HTTPURLResponse, response.statusCode == 200,
-      response.url?.scheme == "https", data.count <= 2 * 1_024 * 1_024
-    else { throw AppDownloadError.invalidMetadata }
+    let data = try await Self.metadata(for: request, maximumSize: 2 * 1_024 * 1_024)
     return try AppDownloadRelease(data: data, source: self)
+  }
+
+  static func metadata(
+    for request: URLRequest, maximumSize: Int, session: URLSession = .shared
+  ) async throws -> Data {
+    guard request.url?.isHTTPSWithoutCredentials == true else {
+      throw AppDownloadError.invalidMetadata
+    }
+    do {
+      let (data, response) = try await session.data(for: request, maximumResponseSize: maximumSize)
+      guard let response = response as? HTTPURLResponse, response.statusCode == 200,
+        response.url?.isHTTPSWithoutCredentials == true
+      else { throw AppDownloadError.invalidMetadata }
+      return data
+    } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
+      throw AppDownloadError.invalidMetadata
+    }
   }
 }
 
@@ -66,12 +80,19 @@ struct AppDownloadRelease: Sendable {
     }
     switch source {
     case .homebrew:
-      if let variation = (object["variations"] as? [String: [String: Any]])?[platform] {
-        object.merge(variation) { _, new in new }
+      if let variants = object["variations"] {
+        guard let platforms = variants as? [String: Any] else {
+          throw AppDownloadError.invalidMetadata
+        }
+        if let selected = platforms[platform] {
+          guard let variation = selected as? [String: Any] else {
+            throw AppDownloadError.invalidMetadata
+          }
+          object.merge(variation) { _, new in new }
+        }
       }
       guard let hash = object["sha256"] as? String,
-        hash == "no_check"
-          || hash.range(of: #"^[a-fA-F0-9]{64}$"#, options: .regularExpression) != nil,
+        hash == "no_check" || SHA256Hex.isValid(hash),
         let artifacts = object["artifacts"] as? [[String: Any]],
         !artifacts.contains(where: { $0["pkg"] != nil || $0["installer"] != nil })
       else { throw AppDownloadError.invalidMetadata }
@@ -88,7 +109,7 @@ struct AppDownloadRelease: Sendable {
     }
     guard let rawVersion = object["version"] as? String,
       let address = object["url"] as? String, let url = URL(string: address),
-      url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
+      url.isHTTPSWithoutCredentials,
       ["dmg", "zip"].contains(url.pathExtension.lowercased())
     else { throw AppDownloadError.invalidMetadata }
     version = VersionParser.parse(combinedVersionNumber: rawVersion)
@@ -103,7 +124,7 @@ struct AppDownloadRelease: Sendable {
   #endif
 
   private static func isSafeAppPath(_ path: String) -> Bool {
-    !path.hasPrefix("/") && !path.split(separator: "/").contains("..")
+    !path.hasPrefix("/") && !path.utf8.contains(0) && !path.split(separator: "/").contains("..")
       && path.hasSuffix(".app")
   }
 }

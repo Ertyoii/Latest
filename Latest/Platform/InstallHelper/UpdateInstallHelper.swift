@@ -65,7 +65,7 @@ enum InstallHelper {
     do { try service.register() } catch {
       let cause = error as NSError
       if service.status == .requiresApproval
-        || (cause.domain == kSMErrorDomainFramework as String
+        || (cause.domain == SMAppServiceErrorDomain
           && cause.code == kSMErrorLaunchDeniedByUser)
       {
         throw InstallHelperError.installHelperRequiresApproval

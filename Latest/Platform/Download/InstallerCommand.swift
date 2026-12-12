@@ -10,12 +10,12 @@ enum InstallerCommand {
     if cancellable { try Task.checkCancellation() }
     let process = Process()
     let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    FileManager.default.createFile(atPath: output.path, contents: nil)
-    let handle = try FileHandle(forWritingTo: output)
-    defer {
-      try? handle.close()
-      try? FileManager.default.removeItem(at: output)
+    guard FileManager.default.createFile(atPath: output.path, contents: nil) else {
+      throw CocoaError(.fileWriteUnknown)
     }
+    defer { try? FileManager.default.removeItem(at: output) }
+    let handle = try FileHandle(forWritingTo: output)
+    defer { try? handle.close() }
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
     process.standardInput = FileHandle.nullDevice
@@ -50,10 +50,7 @@ enum InstallerCommand {
     guard !timedOut.withLock({ $0 }) else {
       throw AppDownloadError.toolFailed("The system installer tool timed out.")
     }
-    let reader = try FileHandle(forReadingFrom: output)
-    defer { try? reader.close() }
-    let data = try reader.read(upToCount: 8 * 1_024 * 1_024) ?? Data()
-    guard (try reader.read(upToCount: 1))?.isEmpty != false else {
+    guard let data = BoundedFile.read(output, maximumSize: 8 * 1_024 * 1_024) else {
       throw AppDownloadError.invalidDownload
     }
     guard process.terminationStatus == 0 else {

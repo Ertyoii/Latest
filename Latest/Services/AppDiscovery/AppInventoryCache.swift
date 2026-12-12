@@ -33,8 +33,7 @@ struct AppInventoryCache {
       date = bundle.modificationDate
     }
 
-    func bundle(in directory: URL) -> App.Bundle? {
-      let prefix = directory.path.hasSuffix("/") ? directory.path : directory.path + "/"
+    func bundle(below prefix: String) -> App.Bundle? {
       guard url.isFileURL, url.pathExtension.lowercased() == "app",
         url.standardizedFileURL.path.hasPrefix(prefix),
         let source = App.Source(rawValue: source)
@@ -46,27 +45,34 @@ struct AppInventoryCache {
   }
 
   func load(for directories: [URL]) -> [URL: [App.Bundle]] {
-    guard let data = try? Data(contentsOf: url),
+    guard let data = BoundedFile.read(url, maximumSize: 16 * 1_024 * 1_024),
       let saved = try? PropertyListDecoder().decode([String: [Record]].self, from: data)
     else { return [:] }
     var result = [URL: [App.Bundle]]()
     for directory in directories {
-      let root = directory.standardizedFileURL
-      result[directory] = saved[root.path]?.compactMap { $0.bundle(in: root) }
+      let path = directory.standardizedFileURL.path
+      let prefix = path.hasSuffix("/") ? path : path + "/"
+      result[directory] = saved[path]?.compactMap { $0.bundle(below: prefix) }
     }
     return result
   }
 
-  func store(_ inventory: [URL: [App.Bundle]]) {
+  @discardableResult
+  func store(_ inventory: [URL: [App.Bundle]]) -> Bool {
     var saved = [String: [Record]]()
     for (directory, bundles) in inventory {
       saved[directory.standardizedFileURL.path] = bundles.map(Record.init)
     }
     let encoder = PropertyListEncoder()
     encoder.outputFormat = .binary
-    guard let data = try? encoder.encode(saved) else { return }
-    try? FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? data.write(to: url, options: .atomic)
+    do {
+      let data = try encoder.encode(saved)
+      try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try data.write(to: url, options: .atomic)
+      return true
+    } catch {
+      return false
+    }
   }
 }

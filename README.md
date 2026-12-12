@@ -37,6 +37,8 @@ Each invocation runs script regressions and architecture checks once. Add `--cov
 ./script/test.sh --integration -only-testing:'Latest Tests/UpdateQueueTest'
 ```
 
+The script checks focused selections against the Xcode results. A misspelled method or a class under the wrong target fails the run even if other tests passed.
+
 In Xcode, the `Latest Unit Tests` scheme compiles production sources directly into an unhosted test bundle. The `Latest` scheme defaults to `LatestIntegration`. Select `LatestUI` only when the desktop is available.
 
 Run `./script/format.sh` to apply formatting. The lint script verifies the pinned SwiftLint download. `./script/lint.sh --analyze` builds both schemes without launching apps. Review unused declarations for runtime, conditional and cross-module callers before removal.
@@ -93,7 +95,9 @@ The default audit is offline. Live audits save reports and HTML under `build/` a
 ./script/benchmark_app.sh current
 ```
 
-Optional Release benchmarks measure data processing, startup, selection, release notes, and memory. Compare results on the same hardware and workload. Reports and test output go under `build/`.
+The complexity benchmark runs offline and includes offscreen layout. The app benchmark opens windows and takes focus. Compare results on the same hardware and workload. Reports and test output go under `build/`.
+
+See the [Release measurements and reproduction steps](docs/Performance.md) for timings, CPU and memory comparisons, and the limits of the fixtures.
 
 [MainWindowAppearanceTest](Tests/App/MainWindowAppearanceTest.swift) compares inactive windows against same-host originals in `build/production-visual-reference/main-window-scene-inactive`. It skips when that folder is absent. Captures go to `build/production-visuals/main-window-scene`. Preserve reviewed originals and their provenance when cleaning build output.
 

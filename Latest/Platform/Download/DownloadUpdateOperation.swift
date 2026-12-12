@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Synchronization
 
@@ -17,6 +18,7 @@ class DownloadUpdateOperation: UpdateOperation, @unchecked Sendable {
     work.withLock { work in
       work = Task.detached { [self] in
         do {
+          guard !isCancelled, !isFinished else { throw CancellationError() }
           try Task.checkCancellation()
           try await performUpdate()
           finish()
@@ -28,16 +30,14 @@ class DownloadUpdateOperation: UpdateOperation, @unchecked Sendable {
           finish(with: error)
         }
       }
-      if isCancelled { work?.cancel() }
     }
+    if isCancelled { work.withLock { $0 }?.cancel() }
   }
 
   final override func cancel() {
     super.cancel()
     guard isCancelled else { return }
-    work.withLock { work in
-      work?.cancel()
-    }
+    work.withLock { $0 }?.cancel()
   }
 
   func performUpdate() async throws { fatalError("Subclasses must implement performUpdate") }
@@ -45,7 +45,7 @@ class DownloadUpdateOperation: UpdateOperation, @unchecked Sendable {
   func download(from url: URL, into directory: URL, maximumSize: Int = 8 * 1_024 * 1_024 * 1_024)
     async throws -> URL
   {
-    guard url.scheme == "https" else { throw AppDownloadError.invalidMetadata }
+    guard url.isHTTPSWithoutCredentials else { throw AppDownloadError.invalidMetadata }
     progressState = .downloading(loadedSize: 0, totalSize: 0)
     let delegate = BoundedDownloadDelegate(maximumSize: maximumSize) { [weak self] loaded, total in
       self?.progressState = .downloading(loadedSize: loaded, totalSize: total)
@@ -60,7 +60,7 @@ class DownloadUpdateOperation: UpdateOperation, @unchecked Sendable {
       throw error
     }
     guard !delegate.exceededLimit,
-      (response as? HTTPURLResponse)?.statusCode == 200, response.url?.scheme == "https",
+      response.url?.isHTTPSWithoutCredentials == true,
       (try archive.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= maximumSize
     else { throw AppDownloadError.invalidDownload }
     try Task.checkCancellation()
@@ -99,9 +99,25 @@ class DownloadUpdateOperation: UpdateOperation, @unchecked Sendable {
   static func replaceItem(at target: URL, with candidate: URL, backupDirectory: URL) throws {
     let manager = FileManager.default
     let backup = backupDirectory.appendingPathComponent("original")
-    let hadOriginal = manager.fileExists(atPath: target.path)
+    var staged = stat()
+    var original = stat()
+    guard lstat(candidate.path, &staged) == 0 else { throw AppDownloadError.invalidDownload }
+    let kind = staged.st_mode & S_IFMT
+    guard kind == S_IFDIR || kind == S_IFREG else { throw AppDownloadError.invalidDownload }
+    let hadOriginal = lstat(target.path, &original) == 0
+    // A partial payload can be repaired. An unrelated folder, pipe or
+    // symlink at its name must never be moved and later discarded.
+    guard hadOriginal ? original.st_mode & S_IFMT == kind : errno == ENOENT else {
+      throw AppDownloadError.replacementFailed("Cannot replace the item at \(target.path).")
+    }
     if hadOriginal { try manager.moveItem(at: target, to: backup) }
     do {
+      if hadOriginal {
+        var saved = stat()
+        guard lstat(backup.path, &saved) == 0,
+          saved.st_ino == original.st_ino, saved.st_dev == original.st_dev
+        else { throw AppDownloadError.versionMismatch }
+      }
       try manager.moveItem(at: candidate, to: target)
     } catch {
       if hadOriginal {
@@ -115,7 +131,8 @@ class DownloadUpdateOperation: UpdateOperation, @unchecked Sendable {
   }
 
   static func removeStageUnlessRecoveryIsNeeded(_ stage: URL) {
-    if !FileManager.default.fileExists(atPath: stage.appendingPathComponent("original").path) {
+    var original = stat()
+    if lstat(stage.appendingPathComponent("original").path, &original) != 0, errno == ENOENT {
       try? FileManager.default.removeItem(at: stage)
     }
   }
@@ -172,6 +189,7 @@ final class BoundedDownloadDelegate: NSObject, URLSessionDownloadDelegate, Senda
   /// Async download convenience APIs use a completion handler and omit the
   /// download delegate's progress callbacks. Own a delegate-driven task instead.
   func download(from url: URL, to destination: URL) async throws -> URLResponse {
+    guard !Task.isCancelled else { throw URLError(.cancelled) }
     let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
     defer { session.invalidateAndCancel() }
     return try await withTaskCancellationHandler {
@@ -195,6 +213,14 @@ final class BoundedDownloadDelegate: NSObject, URLSessionDownloadDelegate, Senda
   }
 
   func urlSession(
+    _ session: URLSession, task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+  ) {
+    completionHandler(request.url?.isHTTPSWithoutCredentials == true ? request : nil)
+  }
+
+  func urlSession(
     _ session: URLSession, downloadTask: URLSessionDownloadTask,
     didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
   ) {
@@ -211,8 +237,11 @@ final class BoundedDownloadDelegate: NSObject, URLSessionDownloadDelegate, Senda
     didFinishDownloadingTo location: URL
   ) {
     do {
-      guard let destination = transfer.withLock({ $0.destination }),
-        let response = downloadTask.response
+      guard
+        let destination = transfer.withLock({
+          $0.cancelled || $0.exceededLimit ? nil : $0.destination
+        }),
+        let response = downloadTask.response as? HTTPURLResponse, response.statusCode == 200
       else { throw AppDownloadError.invalidDownload }
       // Foundation deletes the temporary file when this callback returns.
       try FileManager.default.moveItem(at: location, to: destination)
@@ -221,17 +250,19 @@ final class BoundedDownloadDelegate: NSObject, URLSessionDownloadDelegate, Senda
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    if let error { complete(.failure(error)) }
+    // Success was consumed by didFinishDownloadingTo. If Foundation
+    // completed without a file, there is still a waiter to release.
+    complete(.failure(error ?? URLError(.badServerResponse)))
   }
 
   private func complete(_ result: Result<URLResponse, Error>) {
-    let continuation = transfer.withLock { transfer in
+    let (continuation, cancelled) = transfer.withLock { transfer in
       let continuation = transfer.continuation
       transfer.continuation = nil
       transfer.task = nil
       transfer.destination = nil
-      return continuation
+      return (continuation, transfer.cancelled)
     }
-    continuation?.resume(with: result)
+    continuation?.resume(with: cancelled ? .failure(URLError(.cancelled)) : result)
   }
 }

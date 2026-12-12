@@ -8,17 +8,19 @@
 //  Fork contributions © 2026 ertyoii. First committed in this fork 2026-06-04.
 //  Licensed under GPL-3.0; see LICENSE.md.
 
-import Combine
 import Foundation
+import Observation
 
 @MainActor
-final class UpdateCheckingService: NSObject, ObservableObject, UpdateCheckProgressReporting {
-  @Published private(set) var isRunning = false
-  @Published private(set) var isIndeterminate = false
-  @Published private(set) var checkedApps = 0
-  @Published private(set) var totalApps = 0
-  private var currentCheckingGeneration: Int?
-  private var activeCheckingBatches = 0
+@Observable
+final class UpdateCheckingService: UpdateCheckProgressReporting {
+  private(set) var isRunning = false
+  private(set) var checkedApps = 0
+  private(set) var totalApps = 0
+  private var generation: Int?
+  @ObservationIgnored private var batches = 0
+  var isIndeterminate: Bool { isRunning && generation == nil }
+
   private let coordinator: any UpdateCheckCoordinating
   private let appStoreUpdateService: any AppStoreUpdateServicing
   private let workspace: any ApplicationWorkspace
@@ -88,11 +90,10 @@ final class UpdateCheckingService: NSObject, ObservableObject, UpdateCheckProgre
   func updateCheckerDidStartScanningForApps(_ updateChecker: UpdateCheckCoordinator) {
     MigrationTelemetry.shared.scanStarted()
     isRunning = true
-    isIndeterminate = true
+    generation = nil
     checkedApps = 0
     totalApps = 0
-    currentCheckingGeneration = nil
-    activeCheckingBatches = 0
+    batches = 0
   }
 
   func updateChecker(
@@ -100,38 +101,33 @@ final class UpdateCheckingService: NSObject, ObservableObject, UpdateCheckProgre
     didStartCheckingApps numberOfApps: Int,
     generation: Int
   ) {
-    if currentCheckingGeneration != generation {
-      currentCheckingGeneration = generation
-      activeCheckingBatches = 0
-      checkedApps = 0
-      totalApps = 0
-    }
-
-    let isFirstBatch = activeCheckingBatches == 0
-    activeCheckingBatches += 1
-    isRunning = true
-    isIndeterminate = false
-    if isFirstBatch {
+    if self.generation == generation {
+      batches += 1
+      totalApps += numberOfApps
+    } else {
+      isRunning = true
+      self.generation = generation
+      batches = 1
       checkedApps = 0
       totalApps = numberOfApps
-    } else {
-      totalApps += numberOfApps
     }
   }
 
-  func updateChecker(_ updateChecker: UpdateCheckCoordinator, didCheckApp: App) {
-    checkedApps += 1
+  func updateChecker(
+    _ updateChecker: UpdateCheckCoordinator, didCheckApps apps: [App], generation: Int
+  ) {
+    guard self.generation == generation, !apps.isEmpty else { return }
+    checkedApps += apps.count
   }
 
   func updateCheckerDidFinishCheckingForUpdates(
     _ updateChecker: UpdateCheckCoordinator, generation: Int
   ) {
-    guard currentCheckingGeneration == generation else { return }
-    activeCheckingBatches = max(0, activeCheckingBatches - 1)
-    guard activeCheckingBatches == 0 else { return }
-    currentCheckingGeneration = nil
+    guard self.generation == generation else { return }
+    batches -= 1
+    guard batches == 0 else { return }
     isRunning = false
-    isIndeterminate = false
+    self.generation = nil
     MigrationTelemetry.shared.scanFinished(appCount: totalApps)
   }
 }

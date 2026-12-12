@@ -11,7 +11,7 @@ import SwiftUI
 
 /// Observe scan progress at the toolbar boundary, without invalidating the app list.
 struct UpdatesToolbar: ToolbarContent {
-  @ObservedObject var service: UpdateCheckingService
+  let service: UpdateCheckingService
   let reload: () -> Void
 
   var body: some ToolbarContent {

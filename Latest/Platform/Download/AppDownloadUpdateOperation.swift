@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
@@ -106,15 +107,25 @@ final class AppDownloadUpdateOperation: DownloadUpdateOperation, @unchecked Send
   }
 
   static func verifyChecksum(of url: URL, expected: String) throws {
+    try Task.checkCancellation()
     let file = try FileHandle(forReadingFrom: url)
     defer { try? file.close() }
     var hash = SHA256()
-    while let data = try file.read(upToCount: 1_024 * 1_024), !data.isEmpty {
-      try Task.checkCancellation()
-      hash.update(data: data)
+    let descriptor = file.fileDescriptor
+    var buffer = Data(count: 1_024 * 1_024)
+    try buffer.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+      while true {
+        try Task.checkCancellation()
+        let count = read(descriptor, bytes.baseAddress, bytes.count)
+        if count < 0, errno == EINTR { continue }
+        guard count >= 0 else { throw AppDownloadError.invalidDownload }
+        if count == 0 { break }
+        hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: bytes[..<count]))
+      }
     }
-    let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
-    guard actual == expected else { throw AppDownloadError.checksumMismatch }
+    guard SHA256Hex.encode(hash.finalize()) == expected else {
+      throw AppDownloadError.checksumMismatch
+    }
   }
 
   static func validateCompatibility(of url: URL) throws {
@@ -139,8 +150,7 @@ final class AppDownloadUpdateOperation: DownloadUpdateOperation, @unchecked Send
       installed.bundleIdentifier == app.bundleIdentifier
     else { throw AppDownloadError.identityMismatch }
     guard app.version.comparisonForUpdate(to: installed.version) == .older,
-      installed.version.comparisonForUpdate(to: expectedVersion) == .samePrecedence
-        || installed.version.comparisonForUpdate(to: expectedVersion) == .newer
+      [.samePrecedence, .newer].contains(installed.version.comparisonForUpdate(to: expectedVersion))
     else { throw AppDownloadError.versionMismatch }
 
     try validateCompatibility(of: candidate)

@@ -79,6 +79,53 @@ final class AppListSnapshotTest: XCTestCase {
     )
   }
 
+  func testSearchPreservesLocalizedMatchingAndSelectionAcrossFilterChanges() throws {
+    let settings = try isolatedAppListSettings(for: self)
+    let apps = [
+      "Icarus", "iTerm2", "İstanbul", "Straße", "Café", "Cafe\u{301}", "微信", "A-B 12",
+      "Ωμέγα👧äVisual Studio Code", "カレンダー", "Календарь", "ﬁle", "단어장", "𝒉", "👨‍👩‍👧‍👧",
+    ]
+    .map { makeApp(name: $0, versionNumber: "1") }
+    var snapshot = AppListSnapshot(withApps: apps, filterQuery: nil, settings: settings)
+    for query in [
+      "i", "I", "itERM", "ß", "ss", "cafe", "Café", "信", "-", " 12", "a-b", "ωμ", "ダー", "ка",
+      "ﬁ", "fi", "단어", "𝒉", "👧", "文档", "",
+    ] {
+      snapshot = snapshot.refiltered(with: query)
+      let expected = apps.filter {
+        query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
+      }
+      XCTAssertEqual(
+        Set(snapshot.sections.flatMap(\.apps).map(\.identifier)), Set(expected.map(\.identifier)),
+        query)
+      for app in apps {
+        XCTAssertTrue(snapshot.app(withIdentifier: app.identifier) === app)
+        XCTAssertEqual(
+          snapshot.rows.app(withIdentifier: app.identifier) === app, expected.contains(app))
+        XCTAssertEqual(snapshot.firstIndex(of: app), snapshot.entries.firstIndex(of: .app(app)))
+      }
+    }
+    XCTAssertTrue(snapshot.refiltered(with: "E\0").entries.isEmpty)
+  }
+
+  func testTypingCanKeepAllRowsOrReplaceRowsWithoutChangingTheCount() throws {
+    let settings = try isolatedAppListSettings(for: self)
+    let apps = ["Editor A", "Editor B", "Editor C", "Editor D"].map {
+      makeApp(name: $0, versionNumber: "1")
+    }
+    var snapshot = AppListSnapshot(withApps: apps, filterQuery: nil, settings: settings)
+    for query in ["e", "ed", "editor", "editor c", "editor b", "editor z", "z", "dit", ""] {
+      snapshot = snapshot.refiltered(with: query)
+      let fresh = AppListSnapshot(withApps: apps, filterQuery: query, settings: settings)
+      XCTAssertEqual(snapshot.filterQuery, query)
+      XCTAssertEqual(snapshot.entries, fresh.entries, query)
+      for app in apps {
+        XCTAssertEqual(snapshot.firstIndex(of: app), fresh.firstIndex(of: app), query)
+        XCTAssertTrue(snapshot.app(withIdentifier: app.identifier) === app)
+      }
+    }
+  }
+
   func testInstalledAppsFollowSelectedDateAndNameSortOrders() throws {
     let settings = try isolatedAppListSettings(for: self)
     settings.sortOrder = .updateDate

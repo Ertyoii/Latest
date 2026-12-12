@@ -8,7 +8,6 @@
 //  Fork contributions © 2026 ertyoii. First committed in this fork 2026-08-29.
 //  Licensed under GPL-3.0; see LICENSE.md.
 
-import CryptoKit
 import Foundation
 import OSLog
 
@@ -21,8 +20,6 @@ let releaseNotesSignposter = OSSignposter(
   category: "ReleaseNotesPerformance"
 )
 
-private let releaseNotesHTMLCache = ReleaseNotesHTMLCache()
-private let releaseNotesGitHubCache = ReleaseNotesGitHubCache()
 private let sharedReleaseNotesPersistentCache = ReleaseNotesPersistentCache()
 
 /// Handles release notes conversion and loading.
@@ -37,7 +34,11 @@ class ReleaseNotesProvider {
   typealias ResolvedCompletion = @MainActor (Result<ResolvedReleaseNotes, Error>) -> Void
 
   /// Initializes the provider.
-  init(persistentCache: ReleaseNotesPersistentCache = sharedReleaseNotesPersistentCache) {
+  init(
+    persistentCache: ReleaseNotesPersistentCache = sharedReleaseNotesPersistentCache,
+    remote: ReleaseNotesRemote = .shared
+  ) {
+    self.remote = remote
     self.persistentCache = persistentCache
     let cache = NSCache<ReleaseNotesCacheKey, ResolvedReleaseNotesBox>()
     cache.countLimit = 128
@@ -46,6 +47,7 @@ class ReleaseNotesProvider {
   }
 
   private let pipeline = ReleaseNotesPipeline()
+  private let remote: ReleaseNotesRemote
   private let persistentCache: ReleaseNotesPersistentCache
 
   /// Tracks the currently requested release notes operation.
@@ -55,20 +57,29 @@ class ReleaseNotesProvider {
   private var currentReleaseNotesTask: Task<Void, Never>?
 
   /// Provides release notes for the given app.
-  func releaseNotes(for app: App, with completion: @escaping Completion) {
-    resolvedReleaseNotes(for: app) { result in
+  func releaseNotes(
+    for app: App, cacheKey: ReleaseNotesCacheKey? = nil, with completion: @escaping Completion
+  ) {
+    resolvedReleaseNotes(for: app, cacheKey: cacheKey) { result in
       completion(result.map(\.content))
     }
   }
 
-  /// Provides the same UI content together with the source that actually won
-  /// fallback selection and its resulting quality.
-  func resolvedReleaseNotes(for app: App, with completion: @escaping ResolvedCompletion) {
-    let requestID = UUID()
-    currentRequestID = requestID
+  func cancel() {
+    currentRequestID = UUID()
     currentReleaseNotesTask?.cancel()
     currentReleaseNotesTask = nil
     webContentLoader?.cancel()
+  }
+
+  /// Provides the same UI content together with the source that actually won
+  /// fallback selection and its resulting quality.
+  func resolvedReleaseNotes(
+    for app: App, cacheKey: ReleaseNotesCacheKey? = nil,
+    with completion: @escaping ResolvedCompletion
+  ) {
+    cancel()
+    let requestID = currentRequestID
     if let notes = Self.bundledReleaseNotes(for: app) {
       completion(
         .success(
@@ -78,7 +89,7 @@ class ReleaseNotesProvider {
           )))
       return
     }
-    let cacheKey = ReleaseNotesCacheKey(app: app)
+    let cacheKey = cacheKey ?? ReleaseNotesCacheKey(app: app)
     // A new scan can change the source on disk without changing the version or path.
     if let hit = cache.object(forKey: cacheKey), hit.app === app {
       completion(.success(hit.value))
@@ -104,7 +115,7 @@ class ReleaseNotesProvider {
       guard !Task.isCancelled, self.isCurrentRequest(requestID) else { return }
       if let payload,
         let resolved = ReleaseNotesPersistentCache.resolvedReleaseNotes(from: payload),
-        resolved.quality == .genuine, !Self.isEffectivelyEmpty(resolved.content)
+        resolved.quality == .genuine, !resolved.content.isBlank
       {
         self.cache.setObject(
           ResolvedReleaseNotesBox(resolved, for: app), forKey: cacheKey,
@@ -115,7 +126,6 @@ class ReleaseNotesProvider {
 
       self.loadReleaseNotes(primary, fallback: catalog, for: app) { result in
         guard self.isCurrentRequest(requestID) else { return }
-        let result = Self.validated(result)
         // Retry degraded fallbacks when their source recovers.
         if case .success(let resolved) = result, resolved.quality == .genuine {
           self.cache.setObject(
@@ -131,10 +141,8 @@ class ReleaseNotesProvider {
 
   // MARK: - Release Notes Handling
 
-  /// The cache for release notes content.
-  ///
-  /// All content is cached, since any given release notes object requires some sort of modification.
-  private var cache: NSCache<ReleaseNotesCacheKey, ResolvedReleaseNotesBox>
+  /// Only verified, genuine notes are cached.
+  private let cache: NSCache<ReleaseNotesCacheKey, ResolvedReleaseNotesBox>
 
   /// Object loading HTML content for any given URL.
   private var webContentLoader: WebContentLoader?
@@ -212,10 +220,10 @@ class ReleaseNotesProvider {
     case .githubRelease(let apiURL, let fallbackHTML):
       currentReleaseNotesTask = Task { [weak self] in
         guard let self else { return }
-        let releaseNotes = await self.githubReleaseNotes(
+        let releaseNotes = await self.remote.githubReleaseNotes(
           from: apiURL, relevantVersion: relevantVersion ?? app.releaseNotesVersion.buildNumber,
           fallbackHTML: fallbackHTML)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, self.isCurrentRequest(requestID) else { return }
         completion(releaseNotes)
       }
     case .changelog(let urls, let versionPrefix, let allowsLatestFallback, let fallbackHTML):
@@ -249,15 +257,11 @@ class ReleaseNotesProvider {
     _ releaseNotes: Result<ResolvedReleaseNotes, Error>
   ) -> Result<ResolvedReleaseNotes, Error> {
     switch releaseNotes {
-    case .success(let resolved) where isEffectivelyEmpty(resolved.content):
+    case .success(let resolved) where resolved.content.isBlank:
       return .failure(LatestError.releaseNotesUnavailable)
     default:
       return releaseNotes
     }
-  }
-
-  private nonisolated static func isEffectivelyEmpty(_ text: ReleaseNotesContent) -> Bool {
-    text.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   /// Fetches release notes from the given URL.
@@ -269,7 +273,7 @@ class ReleaseNotesProvider {
       guard let self else { return }
 
       do {
-        let html = try await Self.fetchHTML(from: url)
+        let html = try await self.remote.fetchHTML(from: url)
         guard !Task.isCancelled, self.isCurrentRequest(requestID) else { return }
         let releaseNotes = await self.pipeline.resolve(
           ReleaseNotesCandidate(markup: html, baseURL: url, provenance: .remoteURL),
@@ -327,127 +331,6 @@ class ReleaseNotesProvider {
     }
   }
 
-  private func githubReleaseNotes(
-    from url: URL,
-    relevantVersion: String?,
-    fallbackHTML: String?
-  ) async -> Result<ResolvedReleaseNotes, Error> {
-    let latest = url.path.hasSuffix("/releases/latest")
-    var pageSource: URL? = latest ? nil : url
-    var failure: Error = LatestError.releaseNotesUnavailable
-    do {
-      let data = try await Self.fetchGitHubReleaseData(from: url)
-      let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
-      if latest {
-        guard release.matches(version: relevantVersion), let tag = release.tagName else {
-          throw GitHubReleaseFetchError.notFound
-        }
-        // Even the HTML fallback must be pinned to the verified tag.
-        pageSource = url.deletingLastPathComponent().appending(component: "tags").appending(
-          component: tag)
-      }
-      if let releaseNotes = await Self.githubReleaseNotes(
-        fromBody: release.body,
-        title: release.name,
-        baseURL: pageSource.flatMap(Self.githubReleaseWebURL(fromAPIURL:)),
-        relevantVersion: relevantVersion
-      ) {
-        return .success(releaseNotes)
-      }
-    } catch GitHubReleaseFetchError.notFound {
-      pageSource = nil
-    } catch {
-      failure = error
-    }
-
-    guard !Task.isCancelled else { return .failure(CancellationError()) }
-    if let pageSource,
-      let notes = await Self.githubReleasePageNotes(
-        fromAPIURL: pageSource, relevantVersion: relevantVersion)
-    {
-      return .success(notes)
-    }
-    guard let fallbackHTML else { return .failure(failure) }
-    return await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
-      from: fallbackHTML, baseURL: nil, relevantVersion: relevantVersion
-    ).map {
-      ResolvedReleaseNotes(content: $0, quality: .degraded, provenance: .bundledFallback)
-    }
-  }
-
-  private static func githubReleaseNotes(
-    fromBody body: String, title: String?, baseURL: URL?, relevantVersion: String?
-  ) async -> ResolvedReleaseNotes? {
-    let body = deduplicating(title: title, in: body.trimmingCharacters(in: .whitespacesAndNewlines))
-    if let releaseNotes = await githubReleaseNotes(
-      fromUsefulMarkup: body, title: title, baseURL: baseURL, relevantVersion: relevantVersion)
-    {
-      return releaseNotes
-    }
-
-    return await linkedReleaseNotes(
-      fromMarkup: body, baseURL: baseURL, relevantVersion: relevantVersion)
-  }
-
-  private static func githubReleasePageNotes(fromAPIURL apiURL: URL, relevantVersion: String?) async
-    -> ResolvedReleaseNotes?
-  {
-    guard let webURL = githubReleaseWebURL(fromAPIURL: apiURL),
-      let html = try? await fetchHTML(from: webURL)
-    else {
-      return nil
-    }
-    let bodyHTML = await Task.detached(priority: .userInitiated) {
-      githubReleaseBodyHTML(fromHTML: html)
-    }.value
-    guard let bodyHTML else { return nil }
-
-    if let releaseNotes = await githubReleaseNotes(
-      fromUsefulMarkup: bodyHTML, title: nil, baseURL: webURL, relevantVersion: relevantVersion)
-    {
-      return releaseNotes
-    }
-
-    return await linkedReleaseNotes(
-      fromMarkup: bodyHTML, baseURL: webURL, relevantVersion: relevantVersion)
-  }
-
-  private static func githubReleaseNotes(
-    fromUsefulMarkup markup: String, title: String?, baseURL: URL?, relevantVersion: String?
-  ) async -> ResolvedReleaseNotes? {
-    guard
-      let releaseNotes = await ReleaseNotesMarkup.githubAttributedStringByPreparingOffMain(
-        from: markup,
-        title: title,
-        baseURL: baseURL,
-        relevantVersion: relevantVersion
-      )
-    else { return nil }
-    return try? releaseNotes.get().mapToResolved(quality: .genuine, provenance: .githubRelease)
-  }
-
-  private static func linkedReleaseNotes(
-    fromMarkup markup: String, baseURL: URL?, relevantVersion: String?
-  ) async -> ResolvedReleaseNotes? {
-    guard let linkedURL = ReleaseNotesMarkup.firstReleaseNotesURL(in: markup, baseURL: baseURL),
-      linkedURL != baseURL,
-      let linkedHTML = try? await fetchHTML(from: linkedURL)
-    else {
-      return nil
-    }
-
-    if let result = await ReleaseNotesMarkup.attributedStringFromChangelogByPreparingOffMain(
-      fromHTML: linkedHTML,
-      baseURL: linkedURL,
-      relevantVersion: relevantVersion,
-      allowFirstSectionFallback: false
-    ) {
-      return try? result.get().mapToResolved(quality: .genuine, provenance: .changelog)
-    }
-
-    return nil
-  }
-
   private func changelogReleaseNotes(
     from urls: [URL], versionPrefix: String?, allowsLatestFallback: Bool, fallbackHTML: String?,
     requestID: UUID, with completion: @escaping ResolvedCompletion
@@ -455,9 +338,10 @@ class ReleaseNotesProvider {
     currentReleaseNotesTask = Task { [weak self] in
       guard let self else { return }
 
-      if let content = await Self.fetchChangelogContent(
+      if let content = await self.remote.fetchChangelogContent(
         from: urls, versionPrefix: versionPrefix, allowsLatestFallback: allowsLatestFallback)
       {
+        guard !Task.isCancelled, self.isCurrentRequest(requestID) else { return }
         let releaseNotes = await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
           from: content.text,
           baseURL: content.baseURL,
@@ -501,7 +385,9 @@ class ReleaseNotesProvider {
     from urls: [URL], versionPrefix: String?, allowsLatestFallback: Bool, requestID: UUID,
     with completion: @escaping ResolvedCompletion
   ) {
-    var remainingURLs = urls.makeIterator()
+    var seen = Set<URL>()
+    var remainingURLs = urls.filter { ReleaseNotesFetcher.permits($0) && seen.insert($0).inserted }
+      .makeIterator()
     var activeAttemptID = UUID()
     var didComplete = false
 
@@ -523,12 +409,11 @@ class ReleaseNotesProvider {
 
       activeWebContentLoader.load(
         from: url,
-        acceptsContent: { html in
-          await Task.detached {
-            ReleaseNotesMarkup.relevantChangelogText(
-              fromHTML: html, version: versionPrefix, pageURL: url,
-              allowFirstSectionFallback: allowsLatestFallback) != nil
-          }.value
+        extractContent: { @concurrent html in
+          guard !Task.isCancelled else { return nil }
+          return ReleaseNotesMarkup.relevantChangelogText(
+            fromHTML: html, version: versionPrefix, pageURL: url,
+            allowFirstSectionFallback: allowsLatestFallback)
         }
       ) { [self] result in
         guard self.isCurrentRequest(requestID), activeAttemptID == attemptID, !didComplete else {
@@ -536,27 +421,21 @@ class ReleaseNotesProvider {
         }
 
         switch result {
-        case .success(let html):
+        case .success(let text):
           self.currentReleaseNotesTask?.cancel()
           self.currentReleaseNotesTask = Task { [weak self] in
             guard let self else { return }
-            let releaseNotes =
-              await ReleaseNotesMarkup.attributedStringFromChangelogByPreparingOffMain(
-                fromHTML: html,
-                baseURL: url,
-                relevantVersion: versionPrefix,
-                allowFirstSectionFallback: allowsLatestFallback
-              )
+            let releaseNotes = await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
+              from: text, baseURL: url, relevantVersion: nil)
             guard !Task.isCancelled,
               self.isCurrentRequest(requestID),
               activeAttemptID == attemptID,
               !didComplete
             else { return }
-            if let releaseNotes {
+            if case .success(let content) = releaseNotes {
               finish(
-                releaseNotes.map {
-                  ResolvedReleaseNotes(content: $0, quality: .genuine, provenance: .webKit)
-                })
+                .success(
+                  ResolvedReleaseNotes(content: content, quality: .genuine, provenance: .webKit)))
             } else {
               loadNext()
             }
@@ -569,138 +448,6 @@ class ReleaseNotesProvider {
     }
 
     loadNext()
-  }
-
-  private nonisolated static func fetchChangelogContent(
-    from urls: [URL], versionPrefix: String?, allowsLatestFallback: Bool
-  ) async -> ChangelogContent? {
-    await withTaskGroup(of: ChangelogContent?.self) { group in
-      let maximumConcurrentFetches = 2
-      var remainingURLs = ArraySlice(urls)
-      var activeFetches = 0
-
-      func addNextFetch() {
-        guard let url = remainingURLs.popFirst() else { return }
-        activeFetches += 1
-        group.addTask {
-          guard !Task.isCancelled,
-            let html = try? await Self.fetchHTML(from: url)
-          else {
-            return nil
-          }
-
-          return await Self.changelogContent(
-            fromHTML: html, url: url, versionPrefix: versionPrefix,
-            allowsLatestFallback: allowsLatestFallback)
-        }
-      }
-
-      while activeFetches < maximumConcurrentFetches, !remainingURLs.isEmpty {
-        addNextFetch()
-      }
-
-      while activeFetches > 0 {
-        guard let content = await group.next() else { break }
-        activeFetches -= 1
-        if let content {
-          group.cancelAll()
-          return content
-        }
-        addNextFetch()
-      }
-
-      return nil
-    }
-  }
-
-  private nonisolated static func changelogContent(
-    fromHTML html: String, url: URL, versionPrefix: String?, allowsLatestFallback: Bool
-  ) async -> ChangelogContent? {
-    if ReleaseNotesMarkup.usesSourceSpecificTextExtraction(for: url),
-      let text = ReleaseNotesMarkup.relevantChangelogText(
-        fromHTML: html, version: versionPrefix, pageURL: url,
-        allowFirstSectionFallback: allowsLatestFallback)
-    {
-      return ChangelogContent(text: text, baseURL: url)
-    }
-
-    if let releaseHTML = ReleaseNotesMarkup.releaseContentHTML(
-      fromHTML: html, version: versionPrefix, pageURL: url)
-    {
-      return ChangelogContent(text: releaseHTML, baseURL: url)
-    }
-
-    // Select the release already present on this page before following navigation links.
-    if let text = ReleaseNotesMarkup.relevantChangelogText(
-      fromHTML: html, version: versionPrefix, pageURL: url,
-      allowFirstSectionFallback: allowsLatestFallback)
-    {
-      return ChangelogContent(text: text, baseURL: url)
-    }
-
-    if let linkedURL = ReleaseNotesMarkup.linkedChangelogURL(
-      fromHTML: html, version: versionPrefix, pageURL: url),
-      linkedURL != url,
-      let linkedHTML = try? await Self.fetchHTML(from: linkedURL)
-    {
-      if let releaseHTML = ReleaseNotesMarkup.releaseContentHTML(
-        fromHTML: linkedHTML, version: versionPrefix, pageURL: linkedURL)
-      {
-        return ChangelogContent(text: releaseHTML, baseURL: linkedURL)
-      }
-
-      if let text = ReleaseNotesMarkup.relevantChangelogText(
-        fromHTML: linkedHTML, version: versionPrefix, pageURL: linkedURL,
-        allowFirstSectionFallback: false)
-      {
-        return ChangelogContent(text: text, baseURL: linkedURL)
-      }
-    }
-
-    return nil
-  }
-
-  private nonisolated static func fetchHTML(from url: URL) async throws -> String {
-    if isLikelyDownloadURL(url) {
-      throw FetchHTMLError.unusableText
-    }
-
-    return try await releaseNotesHTMLCache.html(for: url) {
-      try await Self.fetchFreshHTML(from: url)
-    }
-  }
-
-  private nonisolated static func fetchFreshHTML(from url: URL) async throws -> String {
-    do {
-      return try await ReleaseNotesFetcher().fetchMarkup(from: url)
-    } catch is ReleaseNotesFetchError {
-      throw FetchHTMLError.unusableText
-    }
-  }
-
-  private nonisolated static func fetchGitHubReleaseData(from url: URL) async throws -> Data {
-    try await releaseNotesGitHubCache.data(for: url) {
-      var request = URLRequest(url: url)
-      request.cachePolicy = .useProtocolCachePolicy
-      request.timeoutInterval = 6
-      request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-      request.setValue("Latest", forHTTPHeaderField: "User-Agent")
-
-      let result = try await URLSessionReleaseNotesHTTPDataLoader().load(
-        request,
-        maximumResponseSize: ReleaseNotesCandidateScorer.maximumMarkupSize
-      )
-      if let response = result.response as? HTTPURLResponse {
-        if response.statusCode == 404 {
-          throw GitHubReleaseFetchError.notFound
-        }
-        if !(200..<300).contains(response.statusCode) {
-          throw FetchHTMLError.unusableText
-        }
-      }
-
-      return result.data
-    }
   }
 
 }

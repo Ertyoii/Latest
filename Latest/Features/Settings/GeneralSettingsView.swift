@@ -11,7 +11,7 @@
 import SwiftUI
 
 struct GeneralSettingsView: View {
-  @ObservedObject var viewModel: SettingsViewModel
+  @Bindable var viewModel: SettingsViewModel
   @AppStorage(ApplicationAppearance.storageKey)
   private var appearanceRawValue = ApplicationAppearance.system.rawValue
 
@@ -53,7 +53,7 @@ struct GeneralSettingsView: View {
           preferenceOption(
             title: "Apps with limited support",
             description: "Update information may be inaccurate. Update these apps outside Latest.",
-            isOn: limitedSupportBinding
+            isOn: $viewModel.includeAppsWithLimitedSupport
           )
 
           Divider()
@@ -61,7 +61,7 @@ struct GeneralSettingsView: View {
           preferenceOption(
             title: "Unsupported apps",
             description: "Show apps without any available update information.",
-            isOn: unsupportedAppsBinding
+            isOn: $viewModel.includeUnsupportedApps
           )
         }
         .padding(10)
@@ -100,19 +100,5 @@ struct GeneralSettingsView: View {
     .toggleStyle(.switch)
     .accessibilityLabel(title)
     .accessibilityHint(description)
-  }
-
-  private var limitedSupportBinding: Binding<Bool> {
-    Binding(
-      get: { viewModel.includeAppsWithLimitedSupport },
-      set: { viewModel.includeAppsWithLimitedSupport = $0 }
-    )
-  }
-
-  private var unsupportedAppsBinding: Binding<Bool> {
-    Binding(
-      get: { viewModel.includeUnsupportedApps },
-      set: { viewModel.includeUnsupportedApps = $0 }
-    )
   }
 }

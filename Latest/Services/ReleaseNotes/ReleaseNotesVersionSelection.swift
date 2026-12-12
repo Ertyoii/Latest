@@ -8,11 +8,16 @@ extension ReleaseNotesMarkup {
     from text: String, version: String?, allowFirstSectionFallback: Bool,
     preferredSuffix: String? = nil
   ) -> String? {
-    let lines = text.components(separatedBy: .newlines)
-
-    guard !lines.isEmpty else { return nil }
-
     let versionCandidates = Self.versionCandidates(from: version)
+    guard !versionCandidates.isEmpty || allowFirstSectionFallback else { return nil }
+    // App Store notes often describe only the current release and omit the
+    // version. Every numeric candidate must contain its shortest prefix.
+    if !allowFirstSectionFallback, let prefix = Self.numericPrefix(of: versionCandidates) {
+      var source = text
+      guard source.withUTF8({ bytes in prefix.withUnsafeBufferPointer { bytes.containsBytes($0) } })
+      else { return nil }
+    }
+    let lines = text.components(separatedBy: .newlines)
     var startIndex: Int?
 
     if !versionCandidates.isEmpty {
@@ -33,38 +38,42 @@ extension ReleaseNotesMarkup {
       let standardMatchers = matchers(preferredSuffix: nil)
       let preferredMatchers = preferredSuffix.map { matchers(preferredSuffix: $0) } ?? []
 
-      func matchingVersionIndex(
-        requiresBoundary: Bool, matchers: [NSRegularExpression], requiresHeading: Bool = false
-      ) -> Int? {
-        for (index, line) in lines.enumerated() {
-          guard !requiresHeading || line.trimmingCharacters(in: .whitespaces).hasPrefix("#"),
-            !Self.looksLikeVersionNavigation(line, at: index, in: lines),
-            !requiresBoundary || Self.looksLikeVersionBoundary(line)
-          else { continue }
+      // Keep the first match at each priority in a single pass. A preferred
+      // platform wins over a heading for a different platform.
+      var preferred: Int?
+      var heading: Int?
+      var boundary: Int?
+      var anyMatch: Int?
+      for (index, line) in lines.enumerated() {
+        let range = NSRange(location: 0, length: line.utf16.count)
+        guard standardMatchers.contains(where: { $0.firstMatch(in: line, range: range) != nil }),
+          !Self.looksLikeVersionNavigation(line, at: index, in: lines)
+        else { continue }
 
-          let line = line.trimmingCharacters(in: .whitespaces)
-          let lineRange = NSRange(line.startIndex..<line.endIndex, in: line)
-          if matchers.contains(where: { regex in
-            regex.firstMatch(in: line, range: lineRange) != nil
+        let isBoundary = Self.looksLikeVersionBoundary(line)
+        if !preferredMatchers.isEmpty {
+          let trimmed = line.trimmingCharacters(in: .whitespaces)
+          let trimmedRange = NSRange(location: 0, length: trimmed.utf16.count)
+          if preferredMatchers.contains(where: {
+            $0.firstMatch(in: trimmed, range: trimmedRange) != nil
           }) {
-            return index
+            if isBoundary {
+              startIndex = index
+              break
+            }
+            if preferred == nil { preferred = index }
           }
         }
-
-        return nil
+        if isBoundary {
+          if heading == nil, line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
+            heading = index
+            if preferredMatchers.isEmpty { break }
+          }
+          if boundary == nil { boundary = index }
+        }
+        if anyMatch == nil { anyMatch = index }
       }
-
-      if preferredSuffix != nil {
-        startIndex =
-          matchingVersionIndex(requiresBoundary: true, matchers: preferredMatchers)
-          ?? matchingVersionIndex(requiresBoundary: false, matchers: preferredMatchers)
-      }
-
-      startIndex =
-        startIndex ?? matchingVersionIndex(
-          requiresBoundary: true, matchers: standardMatchers, requiresHeading: true)
-        ?? matchingVersionIndex(requiresBoundary: true, matchers: standardMatchers)
-        ?? matchingVersionIndex(requiresBoundary: false, matchers: standardMatchers)
+      startIndex = startIndex ?? preferred ?? heading ?? boundary ?? anyMatch
     }
 
     if startIndex == nil, allowFirstSectionFallback {
@@ -81,15 +90,11 @@ extension ReleaseNotesMarkup {
     var endIndex = lines.endIndex
     for index in (startIndex + 1)..<lines.endIndex {
       let line = lines[index]
-      let isImmediateDateAfterBareVersion = !hasBody && Self.looksLikeDateReleaseBoundary(line)
-
+      let isDate = Self.looksLikeDateReleaseBoundary(line)
+      let isImmediateDateAfterBareVersion = !hasBody && isDate
       let isBoundary =
-        if shouldEndAtVersionBoundary {
-          Self.looksLikeVersionBoundary(line)
-            || (Self.looksLikeDateReleaseBoundary(line) && !isImmediateDateAfterBareVersion)
-        } else {
-          Self.looksLikeReleaseBoundary(line)
-        }
+        Self.looksLikeVersionBoundary(line)
+        || (isDate && (!shouldEndAtVersionBoundary || hasBody))
 
       if isBoundary
         && (hasBody || !(exactVersion.map { line.localizedCaseInsensitiveContains($0) } ?? false))
@@ -137,10 +142,16 @@ extension ReleaseNotesMarkup {
   }
 
   static func looksLikeDateReleaseBoundary(_ line: String) -> Bool {
-    let line = line.replacingOccurrences(
-      of: #"^\s*#{1,6}\s+"#, with: "", options: .regularExpression
-    )
-    .trimmingCharacters(in: .whitespaces)
+    guard line.utf8.count >= 9 else { return false }
+    var line = line.trimmingCharacters(in: .whitespaces)
+    if line.hasPrefix("#") {
+      line = line.replacingOccurrences(
+        of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+    }
+    guard let first = line.utf8.first,
+      (65...90).contains(first)
+        || (48...57).contains(first) || first >= 128
+    else { return false }
     return line.range(
       of:
         #"^(?:[A-Z][a-z]+ \d{1,2},? \d{4}|\d{4} [A-Z][a-z]+ \d{1,2}|\d{4}-\d{2}-\d{2})(?:\s*(?:·.*|version\b.*))?\s*$"#,
@@ -148,10 +159,18 @@ extension ReleaseNotesMarkup {
   }
 
   static func looksLikeVersionBoundary(_ line: String) -> Bool {
+    guard line.utf8.contains(UInt8(ascii: ".")) else { return false }
     let line = line.trimmingCharacters(in: .whitespaces)
-    let label = cleaningInlineMarkdown(in: line).replacingOccurrences(
-      of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
-    guard label.count < 180, !label.hasPrefix("-"), !label.hasPrefix("•"),
+    guard !line.hasPrefix("-"), !line.hasPrefix("•") else { return false }
+    var label = cleaningInlineMarkdown(in: line)
+    if label.hasPrefix("#") {
+      label = label.replacingOccurrences(
+        of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+    }
+    // A sentence-ending period alone cannot introduce a version component.
+    guard let firstDot = label.utf8.firstIndex(of: UInt8(ascii: ".")),
+      label.utf8.index(after: firstDot) != label.utf8.endIndex,
+      label.count < 180, !label.hasPrefix("-"), !label.hasPrefix("•"),
       !label.lowercased().hasPrefix("download"),
       let range = label.range(
         of: #"(?i)^(?:[^\d\n]{0,65})v?\d+(?:\.\d+)+(?:[a-z]+\d*)?"#, options: .regularExpression)
@@ -190,7 +209,10 @@ extension ReleaseNotesMarkup {
       && Self.versionNavigationWords.contains(lines[index - 1].lowercased())
   }
 
-  private static func looksLikeDenseVersionNavigation(_ line: String) -> Bool {
+  static func looksLikeDenseVersionNavigation(_ line: String) -> Bool {
+    guard line.utf8.lazy.filter({ $0 == UInt8(ascii: ".") }).prefix(4).count == 4 else {
+      return false
+    }
     let matches = line.matches(of: /\bv?\d+(?:\.\d+){1,}\b/)
     guard matches.count >= 4 else { return false }
 

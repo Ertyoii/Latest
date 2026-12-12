@@ -100,12 +100,12 @@ struct ReleaseNotesCandidateScorer: Sendable {
     of candidate: ReleaseNotesCandidate,
     for context: ReleaseNotesContext
   ) throws -> ReleaseNotesQuality {
+    guard candidate.markup.utf8.count <= maximumMarkupSize else {
+      throw ReleaseNotesCandidateRejection.oversized
+    }
     let trimmedMarkup = candidate.markup.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedMarkup.isEmpty else {
       throw ReleaseNotesCandidateRejection.empty
-    }
-    guard candidate.markup.utf8.count <= maximumMarkupSize else {
-      throw ReleaseNotesCandidateRejection.oversized
     }
     guard !ReleaseNotesMarkup.looksLikeBinaryOrMojibakeText(trimmedMarkup) else {
       throw ReleaseNotesCandidateRejection.malformed
@@ -162,11 +162,13 @@ struct ReleaseNotesPipeline: Sendable {
     self.scorer = scorer
   }
 
+  @concurrent
   func resolve(
     _ candidate: ReleaseNotesCandidate,
     for context: ReleaseNotesContext
   ) async -> Result<ResolvedReleaseNotes, Error> {
     do {
+      try Task.checkCancellation()
       let quality = try scorer.quality(of: candidate, for: context)
       let rendered = await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
         from: candidate.markup,
@@ -203,32 +205,13 @@ struct URLSessionReleaseNotesHTTPDataLoader: ReleaseNotesHTTPDataLoading {
   func load(_ request: URLRequest, maximumResponseSize: Int) async throws
     -> ReleaseNotesFetchResponse
   {
-    let (bytes, response) = try await session.bytes(for: request)
-    if response.expectedContentLength > Int64(maximumResponseSize) {
+    do {
+      let (data, response) = try await session.data(
+        for: request, maximumResponseSize: maximumResponseSize)
+      return ReleaseNotesFetchResponse(data: data, response: response)
+    } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
       throw ReleaseNotesFetchError.oversized
     }
-
-    var data = Data()
-    if response.expectedContentLength > 0 {
-      data.reserveCapacity(min(Int(response.expectedContentLength), maximumResponseSize))
-    }
-    // Appending each byte directly to Data is expensive on large changelogs.
-    // Bound the staging buffer and enforce the limit even without Content-Length.
-    let chunkSize = 16 * 1_024
-    var chunk = [UInt8]()
-    chunk.reserveCapacity(chunkSize)
-    for try await byte in bytes {
-      guard data.count + chunk.count < maximumResponseSize else {
-        throw ReleaseNotesFetchError.oversized
-      }
-      chunk.append(byte)
-      if chunk.count == chunkSize {
-        data.append(contentsOf: chunk)
-        chunk.removeAll(keepingCapacity: true)
-      }
-    }
-    data.append(contentsOf: chunk)
-    return ReleaseNotesFetchResponse(data: data, response: response)
   }
 }
 
@@ -250,31 +233,18 @@ struct ReleaseNotesFetcher: Sendable {
     self.maximumResponseSize = maximumResponseSize
   }
 
-  func fetchMarkup(
-    from url: URL,
-    accept: String = "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.9"
-  ) async throws -> String {
-    guard url.scheme?.lowercased() == "https" else {
-      throw ReleaseNotesFetchError.invalidResponse
-    }
+  static func permits(_ url: URL) -> Bool {
+    url.isHTTPSWithoutCredentials && !ReleaseNotesRemote.isLikelyDownloadURL(url)
+  }
 
-    var request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 6)
-    request.setValue(accept, forHTTPHeaderField: "Accept")
-    request.setValue("Latest", forHTTPHeaderField: "User-Agent")
-    let result = try await loader.load(request, maximumResponseSize: maximumResponseSize)
-
-    if let response = result.response as? HTTPURLResponse {
-      guard (200..<400).contains(response.statusCode) else {
-        throw ReleaseNotesFetchError.invalidResponse
-      }
-      if response.expectedContentLength > Int64(maximumResponseSize) {
-        throw ReleaseNotesFetchError.oversized
-      }
-    }
-    guard result.data.count <= maximumResponseSize else {
+  static func validate(_ response: URLResponse, maximumSize: Int) throws {
+    guard let response = response as? HTTPURLResponse, response.statusCode == 200,
+      let finalURL = response.url, permits(finalURL)
+    else { throw ReleaseNotesFetchError.invalidResponse }
+    guard response.expectedContentLength <= Int64(maximumSize) else {
       throw ReleaseNotesFetchError.oversized
     }
-    if let mimeType = result.response.mimeType?.lowercased(),
+    if let mimeType = response.mimeType?.lowercased(),
       !mimeType.hasPrefix("text/"),
       ![
         "application/atom+xml",
@@ -286,14 +256,29 @@ struct ReleaseNotesFetcher: Sendable {
     {
       throw ReleaseNotesFetchError.invalidResponse
     }
+  }
 
+  @concurrent
+  func fetchMarkup(
+    from url: URL,
+    accept: String = "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.9"
+  ) async throws -> String {
+    guard Self.permits(url) else { throw ReleaseNotesFetchError.invalidResponse }
+    var request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 6)
+    request.setValue(accept, forHTTPHeaderField: "Accept")
+    request.setValue("Latest", forHTTPHeaderField: "User-Agent")
+    let result = try await loader.load(request, maximumResponseSize: maximumResponseSize)
+
+    try Task.checkCancellation()
+    try Self.validate(result.response, maximumSize: maximumResponseSize)
+    guard result.data.count <= maximumResponseSize else { throw ReleaseNotesFetchError.oversized }
     let declaredEncoding = result.response.textEncodingName.flatMap(
       String.Encoding.ianaCharacterSetName)
     let text =
       declaredEncoding.flatMap { String(data: result.data, encoding: $0) } ?? String(
         data: result.data, encoding: .utf8) ?? String(data: result.data, encoding: .isoLatin1)
     guard let text,
-      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      !text.unicodeScalars.allSatisfy({ CharacterSet.whitespacesAndNewlines.contains($0) }),
       !ReleaseNotesMarkup.looksLikeBinaryOrMojibakeText(text)
     else {
       throw ReleaseNotesFetchError.unusableText

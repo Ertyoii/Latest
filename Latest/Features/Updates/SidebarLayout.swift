@@ -2,26 +2,32 @@
 
 import CoreGraphics
 
-/// The ordered layout is built once per snapshot and shared by keyboard
-/// scrolling. Headers and their trailing gaps retain their measured geometry.
+/// Rows have fixed heights. Store one position per section instead of allocating
+/// a frame for every installed app whenever search results change.
 @MainActor
 struct SidebarLayout {
-  let frames: [CGRect]
+  private static let headerHeight =
+    VisualMetrics.sectionHeaderHeight + VisualMetrics.sectionHeaderSpacing
+  private let headers: [Int]
   let contentHeight: CGFloat
 
-  init(entries: [AppListSnapshot.Entry]) {
-    var frames: [CGRect] = []
-    frames.reserveCapacity(entries.count)
-    var y: CGFloat = 0
-    for entry in entries {
-      let isHeader: Bool
-      if case .section = entry { isHeader = true } else { isHeader = false }
-      let height = isHeader ? VisualMetrics.sectionHeaderHeight : VisualMetrics.appRowHeight
-      frames.append(CGRect(x: 0, y: y, width: VisualMetrics.sidebarIdealWidth, height: height))
-      y += height + (isHeader ? VisualMetrics.sectionHeaderSpacing : 0)
+  init(sections: [AppListSnapshot.SectionContent]) {
+    var count = 0
+    headers = sections.map { section in
+      defer { count += section.apps.count + 1 }
+      return count
     }
-    self.frames = frames
-    contentHeight = y
+    contentHeight =
+      CGFloat(count - headers.count) * VisualMetrics.appRowHeight
+      + CGFloat(headers.count) * Self.headerHeight
   }
 
+  func frame(forAppAt index: Int) -> CGRect {
+    let preceding = headers.count { $0 < index }
+    let y =
+      CGFloat(index - preceding) * VisualMetrics.appRowHeight
+      + CGFloat(preceding) * Self.headerHeight
+    return CGRect(
+      x: 0, y: y, width: VisualMetrics.sidebarIdealWidth, height: VisualMetrics.appRowHeight)
+  }
 }

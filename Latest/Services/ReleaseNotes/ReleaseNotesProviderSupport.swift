@@ -47,7 +47,27 @@ extension ReleaseNotesProvider {
     return bundledAppReleaseNotes[version]
   }
 
-  nonisolated static func githubReleaseWebURL(fromAPIURL apiURL: URL) -> URL? {
+}
+
+extension ReleaseNotesRemote {
+  static func githubReleaseAPIURL(owner: String, repository: String, tag: String? = nil) -> URL? {
+    func validComponent(_ component: String) -> Bool {
+      !component.isEmpty && component != "." && component != ".."
+        && component.allSatisfy {
+          $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "."
+        }
+    }
+    guard validComponent(owner), validComponent(repository) else { return nil }
+    let releases = URL(string: "https://api.github.com/repos")!
+      .appending(component: owner)
+      .appending(component: repository)
+      .appending(component: "releases")
+    guard let tag else { return releases.appending(component: "latest") }
+    guard !tag.isEmpty, tag != ".", tag != ".." else { return nil }
+    return releases.appending(component: "tags").appending(component: tag)
+  }
+
+  static func githubReleaseWebURL(fromAPIURL apiURL: URL) -> URL? {
     guard apiURL.host?.caseInsensitiveCompare("api.github.com") == .orderedSame else {
       return nil
     }
@@ -60,69 +80,34 @@ extension ReleaseNotesProvider {
       return nil
     }
 
-    let owner = components[2]
-    let repository = components[3]
-    if components[5] == "latest" {
-      return URL(string: "https://github.com/\(owner)/\(repository)/releases/latest")
+    let releases = URL(string: "https://github.com")!
+      .appending(component: components[2])
+      .appending(component: components[3])
+      .appending(component: "releases")
+    if components.count == 6, components[5] == "latest" {
+      return releases.appending(component: "latest")
     }
 
     guard components.count >= 7, components[5] == "tags" else { return nil }
-    let tag = components[6]
-    return URL(string: "https://github.com/\(owner)/\(repository)/releases/tag/\(tag)")
+    // A decoded tag may contain slashes or URL delimiters. Encode it once
+    // as a complete tag, including every component of an unescaped ref.
+    let tag = components.dropFirst(6).joined(separator: "/")
+    return releases.appending(component: "tag").appending(component: tag)
   }
 
-  nonisolated static func githubReleaseBodyHTML(fromHTML html: String) -> String? {
+  static func githubReleaseBodyHTML(fromHTML html: String) -> String? {
     guard
-      let markerRange = html.range(of: #"data-test-selector="body-content""#)
-        ?? html.range(of: #"data-test-selector='body-content'"#)
-    else {
-      return nil
-    }
-
-    guard
-      let openingDivRange = html[..<markerRange.lowerBound].range(
-        of: "<div", options: [.backwards, .caseInsensitive]),
-      let openingTagEndRange = html.range(
-        of: ">", range: openingDivRange.lowerBound..<html.endIndex)
-    else {
-      return nil
-    }
-
-    var depth = 1
-    var searchStart = openingTagEndRange.upperBound
-    while searchStart < html.endIndex {
-      let nextOpeningDiv = html.range(
-        of: "<div", options: .caseInsensitive, range: searchStart..<html.endIndex)
-      let nextClosingDiv = html.range(
-        of: "</div>", options: .caseInsensitive, range: searchStart..<html.endIndex)
-
-      guard let closingDiv = nextClosingDiv else {
-        return nil
-      }
-
-      if let openingDiv = nextOpeningDiv, openingDiv.lowerBound < closingDiv.lowerBound {
-        depth += 1
-        searchStart = openingDiv.upperBound
-        continue
-      }
-
-      depth -= 1
-      if depth == 0 {
-        return String(html[openingTagEndRange.upperBound..<closingDiv.lowerBound])
-          .trimmingCharacters(in: .whitespacesAndNewlines)
-      }
-
-      searchStart = closingDiv.upperBound
-    }
-
-    return nil
+      let body = ReleaseNotesMarkup.firstElement(
+        in: html, tag: .div, withAttribute: ("data-test-selector", "body-content"))
+    else { return nil }
+    return String(html[body.contentRange]).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  nonisolated static func isLikelyDownloadURL(_ url: URL) -> Bool {
+  static func isLikelyDownloadURL(_ url: URL) -> Bool {
     ReleaseNotesProviderConstants.downloadExtensions.contains(url.pathExtension.lowercased())
   }
 
-  nonisolated static func deduplicating(title: String?, in body: String) -> String {
+  static func deduplicating(title: String?, in body: String) -> String {
     guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
       return body
     }
@@ -139,7 +124,7 @@ extension ReleaseNotesProvider {
 
 struct GitHubRelease: Decodable {
   let name: String?
-  let body: String
+  let body: String?
   let tagName: String?
 
   enum CodingKeys: String, CodingKey {
@@ -221,17 +206,17 @@ extension App.Update.ReleaseNotes {
     case .url(let url):
       return "url:\(url.absoluteString)"
     case .html(let string):
-      return "html:\(ReleaseNotesStableDigest.hex(of: Data(string.utf8)))"
+      return "html:\(SHA256Hex.digest(of: string))"
     case .genericMetadata(let string):
-      return "homebrew-metadata:\(ReleaseNotesStableDigest.hex(of: Data(string.utf8)))"
+      return "homebrew-metadata:\(SHA256Hex.digest(of: string))"
     case .githubRelease(let apiURL, let fallbackHTML):
       let fallbackDigest =
-        fallbackHTML.map { ReleaseNotesStableDigest.hex(of: Data($0.utf8)) } ?? ""
+        fallbackHTML.map { SHA256Hex.digest(of: $0) } ?? ""
       return "github:\(apiURL.absoluteString):\(fallbackDigest)"
     case .changelog(let urls, let versionPrefix, let allowsLatestFallback, let fallbackHTML):
       let urlList = urls.map(\.absoluteString).joined(separator: "|")
       let fallbackDigest =
-        fallbackHTML.map { ReleaseNotesStableDigest.hex(of: Data($0.utf8)) } ?? ""
+        fallbackHTML.map { SHA256Hex.digest(of: $0) } ?? ""
       return "changelog:\(urlList):\(versionPrefix ?? ""):\(allowsLatestFallback):\(fallbackDigest)"
     }
   }

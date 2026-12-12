@@ -64,13 +64,38 @@ final class VersionParserTest: XCTestCase {
       VersionParser.parse(combinedVersionNumber: ""), Version(versionNumber: nil, buildNumber: nil))
   }
 
-  func testParsingPreservesUnicodeAcrossFoundationRegexRanges() {
+  func testParsingPreservesUnicodeAroundDelimiters() {
     for version in ["1.2🚀", "1.2e\u{301}", "版本1.2🚀"] {
       XCTAssertEqual(VersionParser.parse(versionNumber: "v" + version), version)
       XCTAssertEqual(VersionParser.parse(buildNumber: "IU-" + version), version)
       let combined = VersionParser.parse(combinedVersionNumber: version + ",42🚀")
       XCTAssertEqual(combined.versionNumber, version)
       XCTAssertEqual(combined.buildNumber, "42🚀")
+    }
+    XCTAssertEqual(VersionParser.parse(buildNumber: "IU-\u{301}42"), "\u{301}42")
+    XCTAssertEqual(
+      VersionParser.parse(combinedVersionNumber: "版本,\u{301}42").buildNumber, "\u{301}42")
+  }
+
+  func testVendorRulePriorityAndRepeatedComponents() {
+    XCTAssertEqual(VersionParser.parse(buildNumber: "IU-1/2"), "1/2")
+    XCTAssertEqual(VersionParser.parse(buildNumber: "1/a/42"), "42")
+    XCTAssertEqual(VersionParser.parse(versionNumber: "Build v1.2-stable"), "v1.2-stable")
+    XCTAssertEqual(
+      VersionParser.parse(versionNumber: "1-stable-HEAD-old-HEAD-new"), "1-stable-HEAD-old")
+    XCTAssertEqual(VersionParser.parse(versionNumber: "1 (r3) (r4) beta"), "1 (r3)")
+    XCTAssertEqual(VersionParser.parse(buildNumber: "1 (r3) (r4) beta"), "4")
+    XCTAssertEqual(VersionParser.parse(versionNumber: "1.2 (release"), "1.2 (release")
+    XCTAssertEqual(VersionParser.parse(versionNumber: "1.2-demo\r\n"), "1.2")
+    XCTAssertEqual(VersionParser.parse(versionNumber: "1.2-demo\nother"), "1.2-demo")
+    XCTAssertEqual(VersionParser.parse(buildNumber: "42\u{2028}/old"), "42")
+  }
+
+  func testCombinedVersionsKeepEmptyFieldsAndStopAfterTheBuild() {
+    for (raw, display, build) in [("1,,2", "1", ""), (",42", "", "42"), ("1-2,3", "1", "2")] {
+      let version = VersionParser.parse(combinedVersionNumber: raw)
+      XCTAssertEqual(version.versionNumber, display)
+      XCTAssertEqual(version.buildNumber, build)
     }
   }
 }

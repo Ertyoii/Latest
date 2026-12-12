@@ -1,5 +1,5 @@
 //
-//  UpdateCheckerOperation.swift
+//  BoundedUpdateCheckExecutor.swift
 //  Latest
 //
 //  Created by Max Langer on 03.10.19.
@@ -61,50 +61,57 @@ struct BoundedUpdateCheckExecutor: Sendable {
     var scheduledCount = 0
     var completedCount = 0
     var encounteredCancellation = false
-    await withTaskGroup(of: IndexedUpdateCheckResult<Output>.self) { group in
-      var nextInputIndex = 0
+    @Sendable func check(_ index: Int) async -> IndexedUpdateCheckResult<Output> {
+      do {
+        try Task.checkCancellation()
+        return IndexedUpdateCheckResult(
+          index: index, result: .success(try await operation(inputs[index])))
+      } catch {
+        return IndexedUpdateCheckResult(index: index, result: .failure(error))
+      }
+    }
 
-      func addNextTask() {
-        guard nextInputIndex < inputs.count, !Task.isCancelled else { return }
-        let index = nextInputIndex
-        let input = inputs[index]
-        nextInputIndex += 1
+    func accept(_ result: IndexedUpdateCheckResult<Output>) {
+      completedCount += 1
+      if case .failure(let error) = result.result, error is CancellationError {
+        encounteredCancellation = true
+      }
+      if collectResults { results.append(result) }
+      onCompletion?(result)
+    }
+
+    if maximumConcurrentTasks == 1 || inputs.count <= 1 {
+      // Homebrew matches use one shared catalog. A child task per synchronous
+      // lookup adds scheduling work without creating any parallelism.
+      for index in inputs.indices {
+        guard !Task.isCancelled else { break }
         scheduledCount += 1
-        group.addTask {
-          do {
-            try Task.checkCancellation()
-            return IndexedUpdateCheckResult(
-              index: index, result: .success(try await operation(input)))
-          } catch {
-            return IndexedUpdateCheckResult(index: index, result: .failure(error))
+        accept(await check(index))
+      }
+    } else {
+      await withTaskGroup(of: IndexedUpdateCheckResult<Output>.self) { group in
+        func addNextTask() {
+          guard scheduledCount < inputs.count, !Task.isCancelled else { return }
+          let index = scheduledCount
+          scheduledCount += 1
+          group.addTask { await check(index) }
+        }
+        for _ in 0..<min(maximumConcurrentTasks, inputs.count) { addNextTask() }
+        while let result = await group.next() {
+          accept(result)
+          if Task.isCancelled {
+            group.cancelAll()
+          } else {
+            addNextTask()
           }
         }
       }
-
-      for _ in 0..<min(maximumConcurrentTasks, inputs.count) {
-        addNextTask()
-      }
-
-      while let result = await group.next() {
-        completedCount += 1
-        if case .failure(let error) = result.result, error is CancellationError {
-          encounteredCancellation = true
-        }
-        if collectResults {
-          results.append(result)
-        }
-        onCompletion?(result)
-        if Task.isCancelled {
-          group.cancelAll()
-        } else {
-          addNextTask()
-        }
-      }
+      if collectResults { results.sort { $0.index < $1.index } }
     }
 
     let wasCancelled = Task.isCancelled || encounteredCancellation
     return UpdateCheckExecution(
-      results: collectResults ? results.sorted { $0.index < $1.index } : [],
+      results: results,
       metrics: UpdateCheckExecutionMetrics(
         scheduledCount: scheduledCount,
         completedCount: completedCount,

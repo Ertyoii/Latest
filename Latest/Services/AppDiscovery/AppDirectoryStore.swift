@@ -12,7 +12,7 @@ typealias AppDirectoryUpdateHandler = @MainActor @Sendable () -> Void
 
 protocol AppDirectoryStoring: AnyObject {
   var URLs: [URL] { get }
-  func add(_ url: URL)
+  func add(_ urls: [URL])
   func remove(_ url: URL)
   func canRemove(_ url: URL) -> Bool
 }
@@ -20,93 +20,73 @@ protocol AppDirectoryStoring: AnyObject {
 /// Object that takes care of storing and observing application directories.
 final class AppDirectoryStore: AppDirectoryStoring {
 
-  private let observer: NSKeyValueObservation?
+  private let defaults: UserDefaults
+  private let observer: NSKeyValueObservation
 
-  /// Initializes the store with the given update handler.
-  init(updateHandler: @escaping AppDirectoryUpdateHandler) {
-    observer = UserDefaults.standard.observe(
-      \.directoryPaths,
-      changeHandler: { _, _ in
-        Task { @MainActor in
-          updateHandler()
-        }
-      })
+  init(userDefaults: UserDefaults = .standard, updateHandler: @escaping AppDirectoryUpdateHandler) {
+    defaults = userDefaults
+    observer = userDefaults.observe(\.directoryPaths) { _, _ in
+      Task { @MainActor in updateHandler() }
+    }
   }
 
-  // MARK: - URLs
-
-  /// The URLs stored in this object.
   var URLs: [URL] {
-    (Self.defaultURLs + customURLs).deduplicated()
+    let urls = Self.defaultURLs
+    guard let paths = defaults.directoryPaths, !paths.isEmpty else { return urls }
+    var known = Set(urls)
+    return urls
+      + paths.compactMap { path in
+        let url = Self.directory(path)
+        return known.insert(url).inserted ? url : nil
+      }
   }
 
-  /// Set of URLs that will always be checked.
   private static let defaultURLs: [URL] = {
     let fileManager = FileManager.default
-    let applicationURLs = [FileManager.SearchPathDomainMask.localDomainMask, .userDomainMask]
-      .flatMap { (domainMask) -> [URL] in
-        return fileManager.urls(for: .applicationDirectory, in: domainMask)
-      }
-
-    return applicationURLs.filter { url -> Bool in
-      return fileManager.fileExists(atPath: url.path)
-    }.deduplicated()
+    return [FileManager.SearchPathDomainMask.localDomainMask, .userDomainMask]
+      .flatMap { fileManager.urls(for: .applicationDirectory, in: $0) }
+      .filter { fileManager.fileExists(atPath: $0.path) }
+      .map { directory($0.path) }
   }()
 
-  /// User-definable URLs.
-  private var customURLs: [URL] {
-    get {
-      guard let paths = UserDefaults.standard.directoryPaths else { return [] }
-
-      return paths.map { path in
-        URL(filePath: path, directoryHint: .isDirectory, relativeTo: nil)
-      }
-    }
-
-    set {
-      UserDefaults.standard.directoryPaths = newValue.map { $0.relativePath }
-    }
+  private static func directory(_ path: String) -> URL {
+    URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL
   }
 
-  // MARK: - Actions
-
-  /// Adds the given URL to the store.
-  ///
-  /// This method does nothing if the URL already exists.
-  func add(_ url: URL) {
-    // Ignore adding the same URL multiple times
-    guard !URLs.contains(url) else { return }
-    customURLs.append(url)
+  /// A single preference write starts one discovery pass for the whole selection.
+  func add(_ urls: [URL]) {
+    guard !urls.isEmpty else { return }
+    var paths = defaults.directoryPaths ?? []
+    var known = Set(Self.defaultURLs)
+    known.formUnion(paths.lazy.map(Self.directory))
+    let originalCount = paths.count
+    for url in urls where url.isFileURL {
+      let directory = Self.directory(url.path)
+      if known.insert(directory).inserted { paths.append(directory.path) }
+    }
+    guard paths.count != originalCount else { return }
+    defaults.set(paths, forKey: #keyPath(UserDefaults.directoryPaths))
   }
 
-  /// Removes the custom URL, if set.
   func remove(_ url: URL) {
-    customURLs.removeAll(where: { $0 == url })
+    guard url.isFileURL, let paths = defaults.directoryPaths else { return }
+    let directory = Self.directory(url.path)
+    guard !Self.defaultURLs.contains(directory) else { return }
+    let remaining = paths.filter { Self.directory($0) != directory }
+    guard paths.count != remaining.count else { return }
+    defaults.set(remaining, forKey: #keyPath(UserDefaults.directoryPaths))
   }
 
-  /// Whether the URL can be removed from the store.
   func canRemove(_ url: URL) -> Bool {
-    customURLs.contains(url) && !Self.defaultURLs.contains(url)
+    guard url.isFileURL else { return false }
+    let directory = Self.directory(url.path)
+    return !Self.defaultURLs.contains(directory)
+      && defaults.directoryPaths?.contains { Self.directory($0) == directory } == true
   }
 }
 
 extension UserDefaults {
-  private static let directoryPathsKey = "directoryPaths"
-  @objc dynamic var directoryPaths: [String]? {
-    get {
-      stringArray(forKey: Self.directoryPathsKey)
-    }
-    set {
-      setValue(newValue, forKey: Self.directoryPathsKey)
-    }
-  }
-}
-
-extension Array where Element == URL {
-  fileprivate func deduplicated() -> [URL] {
-    var seen = Set<URL>()
-    return filter { url in
-      seen.insert(url.standardizedFileURL).inserted
-    }
+  @objc fileprivate dynamic var directoryPaths: [String]? {
+    stringArray(forKey: #keyPath(UserDefaults.directoryPaths))
   }
 }

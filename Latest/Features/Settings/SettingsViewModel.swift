@@ -8,11 +8,12 @@
 //  Fork contributions © 2026 ertyoii. First committed in this fork 2026-06-04.
 //  Licensed under GPL-3.0; see LICENSE.md.
 
-import Combine
 import Foundation
+import Observation
 
 @MainActor
-final class SettingsViewModel: ObservableObject {
+@Observable
+final class SettingsViewModel {
   typealias DirectoryStoreFactory = (@escaping AppDirectoryUpdateHandler) -> any AppDirectoryStoring
 
   enum Tab: CaseIterable, Hashable {
@@ -30,13 +31,17 @@ final class SettingsViewModel: ObservableObject {
 
   }
 
-  @Published var selectedTab: Tab = .general
-  @Published private(set) var directoryURLs: [URL] = []
-  @Published var selectedDirectory: URL?
+  var selectedTab: Tab = .general {
+    didSet {
+      if selectedTab == .locations && oldValue != .locations { refreshDirectories() }
+    }
+  }
+  private(set) var directoryURLs: [URL] = []
+  var selectedDirectory: URL?
 
   private let settings: any AppListSettingsProviding
   private let directoryStoreFactory: DirectoryStoreFactory
-  private lazy var directoryStore = directoryStoreFactory { [weak self] in
+  @ObservationIgnored private lazy var directoryStore = directoryStoreFactory { [weak self] in
     self?.refreshDirectories()
   }
 
@@ -48,27 +53,32 @@ final class SettingsViewModel: ObservableObject {
   ) {
     self.settings = settings
     self.directoryStoreFactory = directoryStoreFactory
-    refreshDirectories()
   }
 
   var includeAppsWithLimitedSupport: Bool {
     get {
-      settings.includeAppsWithLimitedSupport
+      access(keyPath: \.includeAppsWithLimitedSupport)
+      return settings.includeAppsWithLimitedSupport
     }
     set {
-      settings.includeAppsWithLimitedSupport = newValue
-      objectWillChange.send()
+      guard settings.includeAppsWithLimitedSupport != newValue else { return }
+      withMutation(keyPath: \.includeAppsWithLimitedSupport) {
+        settings.includeAppsWithLimitedSupport = newValue
+      }
     }
 
   }
 
   var includeUnsupportedApps: Bool {
     get {
-      settings.includeUnsupportedApps
+      access(keyPath: \.includeUnsupportedApps)
+      return settings.includeUnsupportedApps
     }
     set {
-      settings.includeUnsupportedApps = newValue
-      objectWillChange.send()
+      guard settings.includeUnsupportedApps != newValue else { return }
+      withMutation(keyPath: \.includeUnsupportedApps) {
+        settings.includeUnsupportedApps = newValue
+      }
     }
   }
 
@@ -78,7 +88,7 @@ final class SettingsViewModel: ObservableObject {
   }
 
   func addDirectories(_ urls: [URL]) {
-    urls.forEach(directoryStore.add)
+    directoryStore.add(urls)
     refreshDirectories()
   }
 
@@ -92,7 +102,8 @@ final class SettingsViewModel: ObservableObject {
   /// Refreshes locations and clears selection when its directory was removed.
   func refreshDirectories() {
     MigrationTelemetry.shared.measureSettingsRefresh {
-      directoryURLs = directoryStore.URLs
+      let urls = directoryStore.URLs
+      if urls != directoryURLs { directoryURLs = urls }
       if let selectedDirectory, !directoryURLs.contains(selectedDirectory) {
         self.selectedDirectory = nil
       }

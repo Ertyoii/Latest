@@ -38,6 +38,7 @@ class AppLibrary: @unchecked Sendable {
   private var reloadHandler: ReloadHandler?
   private var hasPublishedInventory = false
   private var cachedDirectories = [URL: [App.Bundle]]()
+  private var savedInventoryFile: FileSystemItemSignature?
   private var didReadCache = false
   private struct Replacement {
     let token: UUID
@@ -75,7 +76,9 @@ class AppLibrary: @unchecked Sendable {
 
   private var scheduledUpdateWorkItem: DispatchWorkItem?
 
-  private static let updateCoalescingInterval: TimeInterval = 0.5
+  // AppDirectory spends the first 250 ms of the half-second settling period
+  // coalescing writes. Batch completed collections across locations here.
+  private static let updateCoalescingInterval: TimeInterval = 0.25
 
   // MARK: - Actions
 
@@ -166,7 +169,7 @@ class AppLibrary: @unchecked Sendable {
     for url in removedURLs {
       directories[url] = nil
       pendingDirectories[url] = nil
-      cachedDirectories[url] = nil
+      if !hasPublishedInventory { cachedDirectories[url] = nil }
     }
     for url in urls {
       let existing = directories[url]
@@ -267,14 +270,28 @@ class AppLibrary: @unchecked Sendable {
   private func performUpdate() {
     guard pendingDirectories.isEmpty else { return }
     hasPublishedInventory = true
-    cachedDirectories.removeAll()
     let inventory = currentInventory()
     let bundles = Self.uniqueBundles(directoryURLs.compactMap { inventory[$0] })
     appLibraryLogger.info("Publishing \(bundles.count, privacy: .public) discovered apps")
     let handler = reloadHandler ?? updateHandler
     reloadHandler = nil
     handler(bundles)
-    cache?.store(inventory)
+    guard let cache else { return }
+    // A manual scan still checks every provider, but need not rewrite an
+    // unchanged inventory. Bundle equality alone compares only the path.
+    if let savedInventoryFile, cachedDirectories.count == inventory.count,
+      inventory.allSatisfy({ url, bundles in
+        cachedDirectories[url]?.elementsEqual(
+          bundles,
+          by: {
+            $0 === $1 || $0.matchesMetadata(of: $1)
+          }) == true
+      }), savedInventoryFile == FileSystemItemSignature(url: cache.url)
+    {
+      return
+    }
+    cachedDirectories = inventory
+    savedInventoryFile = cache.store(inventory) ? FileSystemItemSignature(url: cache.url) : nil
   }
 
   private func scheduleUpdate() {

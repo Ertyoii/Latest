@@ -1,5 +1,5 @@
 //
-//  AppStoreCheckerOperationTest.swift
+//  AppStoreUpdateCheckerTest.swift
 //  Latest Tests
 //
 //  Created by ertyoii on 12.05.26.
@@ -15,7 +15,7 @@ import XCTest
 
 @testable import Latest
 
-class AppStoreCheckerOperationTest: XCTestCase {
+class AppStoreUpdateCheckerTest: XCTestCase {
   @MainActor
   func testDownloadObserverRegistrationReturnsRemovableStringToken() {
     let observer = PassiveAppStoreDownloadObserver()
@@ -145,7 +145,7 @@ class AppStoreCheckerOperationTest: XCTestCase {
       version: Version(versionNumber: "1", buildNumber: nil), name: "Native",
       bundleIdentifier: "com.example.native.\(UUID())", fileURL: temporaryAppURL(),
       source: .appStore)
-    let update = try await AppStoreUpdateCheckerOperation(with: app, session: session).check()
+    let update = try await AppStoreUpdateChecker(with: app, session: session).check()
     guard case .builtIn = update.updateAction else {
       return XCTFail(
         "A native app must retain its update capability when manual mode later changes")
@@ -156,7 +156,7 @@ class AppStoreCheckerOperationTest: XCTestCase {
     let wrapped = App.Bundle(
       version: app.version, name: "Wrapped", bundleIdentifier: "com.example.wrapped.\(UUID())",
       fileURL: wrappedURL, source: .appStore)
-    let wrappedUpdate = try await AppStoreUpdateCheckerOperation(with: wrapped, session: session)
+    let wrappedUpdate = try await AppStoreUpdateChecker(with: wrapped, session: session)
       .check()
     guard case .external = wrappedUpdate.updateAction else {
       return XCTFail("Wrapped iOS apps must keep their external-only capability")
@@ -173,7 +173,7 @@ class AppStoreCheckerOperationTest: XCTestCase {
       version: Version(versionNumber: "1", buildNumber: nil), name: "Native",
       bundleIdentifier: "com.example.store.\(UUID())", fileURL: temporaryAppURL(), source: .appStore
     )
-    let update = try await AppStoreUpdateCheckerOperation(with: bundle, session: session).check()
+    let update = try await AppStoreUpdateChecker(with: bundle, session: session).check()
     let app = App(bundle: bundle, update: .success(update), isIgnored: false)
     let queue = UpdateQueue.shared
     let suspended = queue.isSuspended
@@ -235,6 +235,54 @@ class AppStoreCheckerOperationTest: XCTestCase {
     }
   }
 
+  func testProductPagePreservesPathQueryAndFractionalReleaseDate() throws {
+    func entry(_ page: String, id: UInt64 = 123) throws -> AppStoreEntry {
+      let json = """
+        {"version":"2","minimumOsVersion":"14.0","bundleId":"com.example.app",
+         "trackId":\(id),"trackViewUrl":"\(page)","currentVersionReleaseDate":"2026-10-02T03:19:36.125Z"}
+        """
+      return try JSONDecoder().decode(AppStoreEntry.self, from: Data(json.utf8))
+    }
+    let product = try entry(
+      "https://apps.apple.com/us/app/https-tools/id123?source=https%3A%2F%2Ftest")
+    XCTAssertEqual(
+      product.pageURL.absoluteString,
+      "macappstore://apps.apple.com/us/app/https-tools/id123?source=https%3A%2F%2Ftest")
+    XCTAssertEqual(
+      product.date, try Date("2026-10-02T03:19:36Z", strategy: .iso8601).addingTimeInterval(0.125))
+    XCTAssertEqual(try entry("https://itunes.apple.com/app/id123").pageURL.scheme, "macappstore")
+    for page in [
+      "https://apps.apple.com/app/id124", "file:///app/id123",
+      "https://apps.apple.com.example/app/id123", "https://user@apps.apple.com/app/id123",
+      "https://apps.apple.com:8080/app/id123", "http://apps.apple.com/app/id123",
+    ] {
+      XCTAssertThrowsError(try entry(page), page)
+    }
+    XCTAssertThrowsError(try entry("https://apps.apple.com/app/id0", id: 0))
+  }
+
+  func testLookupRejectsPartialResponsesAndUnrelatedBundles() async throws {
+    for status in [206, 200] {
+      let (checker, session, control, identifier) = controlledLookup()
+      defer {
+        session.invalidateAndCancel()
+        ControlledAppStoreURLProtocol.controls.withLock { $0[identifier] = nil }
+      }
+      let lookup = Task { try await checker.check() }
+      await fulfillment(of: [control.started], timeout: 2)
+      let request = try XCTUnwrap(control.firstRequest)
+      request.complete(
+        statusCode: status, bundleIdentifier: status == 200 ? "com.example.other" : identifier)
+      do {
+        _ = try await lookup.value
+        XCTFail("Unexpected release from status \(status)")
+      } catch {
+        XCTAssertEqual((error as? URLError)?.code, .badServerResponse)
+      }
+      XCTAssertEqual(control.requestCount, 1)
+    }
+  }
+
   func testCancelledLookupReaderStopsWhileSharedFetchContinues() async throws {
     let (checker, session, control, identifier) = controlledLookup()
     defer {
@@ -267,7 +315,7 @@ class AppStoreCheckerOperationTest: XCTestCase {
   private func controlledLookup(
     failure: URLError.Code? = nil, firstEmptyStatus: Int? = nil
   ) -> (
-    AppStoreUpdateCheckerOperation, URLSession, ControlledAppStoreURLProtocol.Control, String
+    AppStoreUpdateChecker, URLSession, ControlledAppStoreURLProtocol.Control, String
   ) {
     let identifier = "com.example.lookup.\(UUID())"
     let control = ControlledAppStoreURLProtocol.Control(
@@ -280,96 +328,77 @@ class AppStoreCheckerOperationTest: XCTestCase {
       version: Version(versionNumber: "1.0", buildNumber: nil), name: "Lookup",
       bundleIdentifier: identifier, fileURL: temporaryAppURL(), source: .appStore)
     return (
-      AppStoreUpdateCheckerOperation(with: app, session: session), session, control, identifier
+      AppStoreUpdateChecker(with: app, session: session), session, control, identifier
     )
   }
 
   func testNativeMacAppStoreAppsPreferDesktopLookupBeforeFallback() throws {
     XCTAssertEqual(
-      AppStoreUpdateCheckerOperation.lookupEntityTypes(isIOSAppBundle: false),
+      AppStoreUpdateChecker.lookupEntityTypes(isIOSAppBundle: false),
       ["desktopSoftware", "macSoftware"])
   }
 
   func testWrappedIOSAppsSkipDesktopLookup() throws {
     XCTAssertEqual(
-      AppStoreUpdateCheckerOperation.lookupEntityTypes(isIOSAppBundle: true), ["macSoftware"])
+      AppStoreUpdateChecker.lookupEntityTypes(isIOSAppBundle: true), ["macSoftware"])
   }
 
   func testLookupBundleIdentifiersPreferExactIdentifierBeforeAliases() throws {
     XCTAssertEqual(
-      AppStoreUpdateCheckerOperation.lookupBundleIdentifiers(for: "com.example.App"),
+      AppStoreUpdateChecker.lookupBundleIdentifiers(for: "com.example.App"),
       ["com.example.App"]
     )
   }
 
   func testLookupBundleIdentifiersIncludeLegacyIWorkAliases() throws {
     XCTAssertEqual(
-      AppStoreUpdateCheckerOperation.lookupBundleIdentifiers(for: "com.apple.iWork.Keynote"),
+      AppStoreUpdateChecker.lookupBundleIdentifiers(for: "com.apple.iWork.Keynote"),
       ["com.apple.iWork.Keynote", "com.apple.Keynote"]
     )
     XCTAssertEqual(
-      AppStoreUpdateCheckerOperation.lookupBundleIdentifiers(for: "com.apple.iWork.Numbers"),
+      AppStoreUpdateChecker.lookupBundleIdentifiers(for: "com.apple.iWork.Numbers"),
       ["com.apple.iWork.Numbers", "com.apple.Numbers"]
     )
     XCTAssertEqual(
-      AppStoreUpdateCheckerOperation.lookupBundleIdentifiers(for: "com.apple.iWork.Pages"),
+      AppStoreUpdateChecker.lookupBundleIdentifiers(for: "com.apple.iWork.Pages"),
       ["com.apple.iWork.Pages", "com.apple.Pages"]
     )
   }
 
-  func testReceiptURLFallsBackToStandardMacAppReceiptLocation() throws {
+  func testMissingReceiptDoesNotClassifyAnAppAsPurchased() throws {
     let appURL = temporaryAppURL()
     try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
-
-    XCTAssertEqual(
-      AppStoreReceipt.url(forAppAt: appURL),
-      appURL.appendingPathComponent("Contents/_MASReceipt/receipt", isDirectory: false)
-    )
+    XCTAssertNil(AppStoreReceipt.find(inContentsAt: appURL.path + "/Contents"))
   }
 
-  func testCanPerformUpdateCheckRequiresExistingReceipt() throws {
+  func testFindsStandardMacAppReceipt() throws {
     let appURL = temporaryAppURL()
-    try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
-
-    XCTAssertFalse(AppStoreUpdateCheckerOperation.canPerformUpdateCheck(forAppAt: appURL))
+    try writeReceipt(at: appURL.appending(path: "Contents/_MASReceipt/receipt"))
+    XCTAssertEqual(AppStoreReceipt.find(inContentsAt: appURL.path + "/Contents"), .standard)
+    XCTAssertFalse(AppStoreUpdateChecker.isIOSAppBundle(at: appURL))
   }
 
-  func testCanPerformUpdateCheckFindsStandardMacAppReceipt() throws {
-    let appURL = temporaryAppURL()
-    let receiptURL = AppStoreReceipt.standardReceiptURL(forAppAt: appURL)
-    try writeReceipt(at: receiptURL)
-
-    XCTAssertTrue(AppStoreUpdateCheckerOperation.canPerformUpdateCheck(forAppAt: appURL))
-    XCTAssertFalse(AppStoreUpdateCheckerOperation.isIOSAppBundle(at: appURL))
-  }
-
-  func testReceiptURLFindsExistingWrappedIOSReceipt() throws {
+  func testFindsWrappedIOSReceipt() throws {
     let appURL = temporaryAppURL()
     let receiptURL = appURL.appendingPathComponent(
       "Contents/Wrapper/WrappedBundle.app/_MASReceipt/receipt", isDirectory: false)
     try writeReceipt(at: receiptURL)
-
-    XCTAssertEqual(
-      AppStoreReceipt.url(forAppAt: appURL)?.resolvingSymlinksInPath(),
-      receiptURL.resolvingSymlinksInPath()
-    )
-    XCTAssertTrue(AppStoreUpdateCheckerOperation.canPerformUpdateCheck(forAppAt: appURL))
-    XCTAssertTrue(AppStoreUpdateCheckerOperation.isIOSAppBundle(at: appURL))
+    guard case .wrapped(let url) = AppStoreReceipt.find(inContentsAt: appURL.path + "/Contents")
+    else { return XCTFail("Missing wrapped receipt") }
+    XCTAssertEqual(url.resolvingSymlinksInPath(), receiptURL.resolvingSymlinksInPath())
+    XCTAssertTrue(AppStoreUpdateChecker.isIOSAppBundle(at: appURL))
   }
 
-  func testStandardReceiptTakesPriorityOverWrappedReceipt() throws {
+  func testStandardReceiptTakesPriorityOverCachedWrappedReceipt() throws {
     let appURL = temporaryAppURL()
-    let standardReceiptURL = AppStoreReceipt.standardReceiptURL(forAppAt: appURL)
-    let wrappedReceiptURL = appURL.appendingPathComponent(
+    let contents = appURL.path + "/Contents"
+    let wrapped = appURL.appendingPathComponent(
       "Contents/Wrapper/WrappedBundle.app/_MASReceipt/receipt", isDirectory: false)
-    try writeReceipt(at: standardReceiptURL)
-    try writeReceipt(at: wrappedReceiptURL)
-
-    XCTAssertEqual(
-      AppStoreReceipt.url(forAppAt: appURL)?.resolvingSymlinksInPath(),
-      standardReceiptURL.resolvingSymlinksInPath()
-    )
-    XCTAssertFalse(AppStoreUpdateCheckerOperation.isIOSAppBundle(at: appURL))
+    try writeReceipt(at: wrapped)
+    let previous = try XCTUnwrap(AppStoreReceipt.find(inContentsAt: contents))
+    try writeReceipt(at: appURL.appending(path: "Contents/_MASReceipt/receipt"))
+    XCTAssertEqual(AppStoreReceipt.find(inContentsAt: contents, previous: previous), .standard)
+    XCTAssertFalse(AppStoreUpdateChecker.isIOSAppBundle(at: appURL))
   }
 
   @MainActor
@@ -424,12 +453,23 @@ class AppStoreCheckerOperationTest: XCTestCase {
     let status = SSDownloadStatus()
     download.status = status
     let queue = CKDownloadQueue.shared()
+    let completion = expectation(description: "Manual installation is already reconciled")
+    let observer = NotificationCenter.default.addObserver(
+      forName: .latestUpdateOperationDidFinish, object: op, queue: nil
+    ) { notification in
+      let completed = notification.object as? AppStoreUpdateOperation
+      XCTAssertTrue(
+        completed?.hasBegunCommit == true, "Do not schedule another discovery after reconciliation")
+      completion.fulfill()
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
     op.downloadQueue(queue, statusChangedFor: download)
     try FileManager.default.removeItem(at: folder)
     status.error = NSError(domain: "PKInstallErrorDomain", code: 201)
     status.isCancelled = true
     op.downloadQueue(queue, changedWithRemoval: download)
-    try await waitForHelper { op.isFinished }
+    await fulfillment(of: [completion], timeout: 2)
+    XCTAssertTrue(op.isFinished)
     XCTAssertNil(op.error)
     XCTAssertEqual(installations.withLock { $0 }, 1)
   }
@@ -573,7 +613,7 @@ class AppStoreCheckerOperationTest: XCTestCase {
       version: Version(versionNumber: "7.67", buildNumber: "1.472078.10"),
       name: "Amazon Kindle", bundleIdentifier: "com.example.Kindle.\(UUID().uuidString)",
       fileURL: temporaryAppURL(), source: .appStore)
-    let checker = AppStoreUpdateCheckerOperation(with: app, session: session)
+    let checker = AppStoreUpdateChecker(with: app, session: session)
 
     let update = try await checker.check()
     XCTAssertEqual(update.remoteVersion.versionNumber, "7.68")
@@ -586,7 +626,7 @@ class AppStoreCheckerOperationTest: XCTestCase {
     XCTAssertEqual(notes, "- Fixed launch.\n- Improved sync.\nThanks for updating.")
 
     // An explicit refresh must fetch current metadata again, beyond the actor cache.
-    await AppStoreUpdateCheckerOperation.invalidateLookupCache()
+    await AppStoreUpdateChecker.invalidateLookupCache()
     let refreshed = try await checker.check()
     XCTAssertTrue(refreshed.updateAvailable)
     XCTAssertEqual(refreshed.remoteVersion.versionNumber, "7.68")
@@ -659,10 +699,11 @@ private final class AppStoreLookupURLProtocol: URLProtocol, @unchecked Sendable 
     let bypassesLocalCache = request.cachePolicy == .reloadIgnoringLocalCacheData
     let fresh = hasFreshURL && bypassesLocalCache
     let entity = items.first { $0.name == "entity" }?.value
+    let bundleID = items.first { $0.name == "bundleId" }!.value!
     // A newer iOS version must never replace a valid native Mac response.
     let version = entity == "desktopSoftware" ? (fresh ? "7.68" : "7.67") : "7.68.1"
     let body = """
-      {"results":[{"version":"\(version)","minimumOsVersion":"14.0",
+      {"results":[{"version":"\(version)","minimumOsVersion":"14.0","bundleId":"\(bundleID)",
       "releaseNotes":"- Fixed launch.<br>- Improved sync.<br />Thanks for updating.",
       "currentVersionReleaseDate":"2026-10-02T03:19:36Z",
       "trackViewUrl":"https://apps.apple.com/us/app/id302584613","trackId":302584613}]}
@@ -720,11 +761,14 @@ private final class ControlledAppStoreURLProtocol: URLProtocol, @unchecked Senda
       complete(empty: isFirst, statusCode: isFirst ? firstEmptyStatus : 200)
     }
   }
-  func complete(empty: Bool = false, statusCode: Int = 200) {
+  func complete(empty: Bool = false, statusCode: Int = 200, bundleIdentifier: String? = nil) {
+    let bundleID =
+      bundleIdentifier ?? URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+      .queryItems?.first { $0.name == "bundleId" }?.value ?? ""
     let body =
       empty
       ? #"{"results":[]}"#
-      : #"{"results":[{"version":"2.0","minimumOsVersion":"14.0","trackViewUrl":"https://apps.apple.com/app/id123","trackId":123}]}"#
+      : #"{"results":[{"version":"2.0","bundleId":"\#(bundleID)","minimumOsVersion":"14.0","trackViewUrl":"https://apps.apple.com/app/id123","trackId":123}]}"#
     client?.urlProtocol(
       self,
       didReceive: HTTPURLResponse(

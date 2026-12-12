@@ -70,8 +70,7 @@ final class SidebarInteractionTest: XCTestCase {
       modificationDate: .distantPast)
     let first = App(bundle: firstBundle, update: nil, isIgnored: false)
     let second = makeTestApp(name: "Pending Beta", version: "1", remoteVersion: "3")
-    store.beginUpdateCheck(generation: 1)
-    store.set(appBundles: [first.bundle, second.bundle])
+    store.set(appBundles: [first.bundle, second.bundle], checkingGeneration: 1)
     let model = UpdatesListViewModel(settings: settings, appProvider: store)
     model.startObserving()
     defer { model.stopObserving() }
@@ -483,7 +482,7 @@ final class SidebarAccessibilityTest: XCTestCase {
     )
 
     let row = UpdateRowView(
-      app: app, selection: UpdateRowSelection(),
+      selection: UpdateRowState(app: app),
       date: formatter.string(from: app.updateDate), showsSupportStatus: true,
       updating: AppUpdateService(queue: UpdateQueue()))
     let label = row.accessibilityLabel

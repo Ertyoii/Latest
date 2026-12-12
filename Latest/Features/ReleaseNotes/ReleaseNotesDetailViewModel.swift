@@ -52,8 +52,10 @@ enum ReleaseNotesDetailContentState {
 
 @MainActor
 protocol ReleaseNotesProviding: AnyObject {
+  func cancel()
   func releaseNotes(
     for app: App,
+    cacheKey: ReleaseNotesCacheKey?,
     with completion: @escaping ReleaseNotesProvider.Completion
   )
 }
@@ -83,23 +85,33 @@ final class ReleaseNotesDetailViewModel: ObservableObject {
 
   func display(_ app: App?, waitForSelectionToSettle: Bool = false) {
     let catalogRevision = ReleaseNotesSourceCatalog.revision
-    guard self.app !== app || catalogRevision != selectionCatalogRevision else { return }
+    let confirmedPendingSelection = !waitForSelectionToSettle && requestTask != nil
+    guard
+      self.app !== app || catalogRevision != selectionCatalogRevision || confirmedPendingSelection
+    else { return }
     selectionCatalogRevision = catalogRevision
     // Rediscovery can change the bundle's Electron feed at the same path and version.
     if let app, app.releaseNotes == nil, self.app?.bundle !== app.bundle { displayedKey = nil }
     if self.app !== app { self.app = app }
     let nextKey =
-      waitForSelectionToSettle ? nil : app.map { ReleaseNotesCacheKey(app: $0).selectionIdentifier }
+      waitForSelectionToSettle ? nil : app.map(ReleaseNotesCacheKey.init(app:))
     // Presentation-only refreshes keep an equivalent request in flight. A
     // pending keyboard selection still needs cancellation when a click returns
     // to the notes already on screen.
-    if !waitForSelectionToSettle && nextKey == displayedKey && requestTask == nil { return }
+    if !waitForSelectionToSettle && nextKey?.selectionIdentifier == displayedKey
+      && requestTask == nil
+    {
+      return
+    }
 
     displayRequestID &+= 1
     let requestID = displayRequestID
     // A cancelled request has no reusable result. Returning to that app must
     // request its notes again; a completed result can remain visible and reused.
-    if loadingTask != nil { displayedKey = nil }
+    if loadingTask != nil {
+      displayedKey = nil
+      if app == nil || waitForSelectionToSettle { releaseNotesProvider.cancel() }
+    }
     loadingTask?.cancel()
     loadingTask = nil
     requestTask?.cancel()
@@ -127,13 +139,13 @@ final class ReleaseNotesDetailViewModel: ObservableObject {
     }
   }
 
-  private func requestNotes(for app: App, requestID: UInt64, key: String? = nil) {
+  private func requestNotes(for app: App, requestID: UInt64, key: ReleaseNotesCacheKey? = nil) {
     // App metadata is immutable. Hash embedded notes only after keyboard
     // selection settles, rather than doing work proportional to every passed
     // changelog's size on the main thread.
-    let nextKey = key ?? ReleaseNotesCacheKey(app: app).selectionIdentifier
-    guard nextKey != displayedKey else { return }
-    displayedKey = nextKey
+    let nextKey = key ?? ReleaseNotesCacheKey(app: app)
+    guard nextKey.selectionIdentifier != displayedKey else { return }
+    displayedKey = nextKey.selectionIdentifier
     if app.error != nil {
       // The background catalog lookup can still recover notes for a failed update check.
       contentState = .message(ReleaseNotesMessage(error: LatestError.releaseNotesUnavailable))
@@ -146,7 +158,7 @@ final class ReleaseNotesDetailViewModel: ObservableObject {
       else { return }
       self.contentState = .loading
     }
-    releaseNotesProvider.releaseNotes(for: app) { [weak self] result in
+    releaseNotesProvider.releaseNotes(for: app, cacheKey: nextKey) { [weak self] result in
       guard let self,
         self.displayRequestID == requestID,
         self.app?.identifier == app.identifier
@@ -155,8 +167,7 @@ final class ReleaseNotesDetailViewModel: ObservableObject {
       self.loadingTask = nil
 
       switch result {
-      case .success(let text)
-      where !text.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+      case .success(let text) where !text.isBlank:
         self.contentState = .text(text)
       case .success:
         self.contentState = .message(

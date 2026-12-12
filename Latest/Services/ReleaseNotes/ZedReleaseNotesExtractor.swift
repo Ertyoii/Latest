@@ -4,9 +4,8 @@
 import Foundation
 
 enum ZedReleaseNotesExtractor {
-  static func zedReleaseText(fromHTML html: String, version: String?, pageURL: URL) -> String? {
-    guard pageURL.host?.localizedCaseInsensitiveContains("zed.dev") == true,
-      let version = version?.trimmingCharacters(in: .whitespacesAndNewlines),
+  static func zedReleaseText(fromHTML html: String, version: String?) -> String? {
+    guard let version = version?.trimmingCharacters(in: .whitespacesAndNewlines),
       !version.isEmpty
     else {
       return nil

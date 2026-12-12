@@ -12,10 +12,27 @@ import AppKit
 import Observation
 import SwiftUI
 
-/// SwiftUI row state shared by selection presentation.
+/// SwiftUI retains a row by installed path. Observe its current metadata
+/// separately from its selection style and all other rows.
 @MainActor
 @Observable
-final class UpdateRowSelection {
+final class UpdateRowState {
+  private struct Metadata {
+    let app: App
+  }
+  private var metadata: Metadata
+  var app: App { metadata.app }
+
+  init(app: App) {
+    metadata = Metadata(app: app)
+  }
+
+  func refresh(with app: App) {
+    // App equality only compares the installed path and version.
+    guard app !== metadata.app else { return }
+    metadata = Metadata(app: app)
+  }
+
   enum Style {
     case unselected, inactive, active
   }
@@ -25,21 +42,20 @@ final class UpdateRowSelection {
 }
 
 struct UpdateRowView: View {
-  let app: App
-  let selection: UpdateRowSelection
+  private var app: App { selection.app }
+  let selection: UpdateRowState
   let showsSupportStatus: Bool
   let updating: any AppUpdating
   let accessibilityLabel: String
-  @State private var loadedIcon: NSImage?
   private let versions: App.DisplayableVersionInformation?
   private let date: String
   @Environment(\.controlActiveState) private var controlActiveState
 
   init(
-    app: App, selection: UpdateRowSelection,
+    selection: UpdateRowState,
     date: String, showsSupportStatus: Bool, updating: any AppUpdating
   ) {
-    self.app = app
+    let app = selection.app
     self.selection = selection
     self.showsSupportStatus = showsSupportStatus
     self.updating = updating
@@ -56,17 +72,10 @@ struct UpdateRowView: View {
 
   var body: some View {
     HStack(spacing: 8) {
-      Image(nsImage: loadedIcon ?? IconCache.shared.cachedIconOrPlaceholder(for: app))
-        .resizable()
-        .scaledToFit()
+      AppIconView(app: app, showsPlaceholder: true)
         .frame(width: 50, height: 50)
         .opacity(controlActiveState == .inactive ? 0.5 : 1)
         .accessibilityHidden(true)
-        .task(id: app.bundle.modificationDate) {
-          let icon = await IconCache.shared.icon(for: app)
-          guard !Task.isCancelled else { return }
-          loadedIcon = icon
-        }
 
       VStack(alignment: .leading, spacing: 0) {
         Text(verbatim: app.name)
@@ -104,7 +113,7 @@ struct UpdateRowView: View {
     }
     .overlay(alignment: .bottomTrailing) {
       SidebarUpdateStatus(
-        app: app, selection: selection, showsSupportStatus: showsSupportStatus, updating: updating
+        selection: selection, showsSupportStatus: showsSupportStatus, updating: updating
       )
       .padding(.bottom, 8)
       .padding(.trailing, 32)
@@ -117,7 +126,7 @@ struct UpdateRowView: View {
 
 /// Color changes leave the text's content and measured layout untouched.
 private struct UpdateRowTextStyle: ViewModifier {
-  let selection: UpdateRowSelection
+  let selection: UpdateRowState
   let secondary: Bool
 
   func body(content: Content) -> some View {
@@ -129,7 +138,7 @@ private struct UpdateRowTextStyle: ViewModifier {
 }
 
 private struct UpdateRowSeparator: View {
-  let selection: UpdateRowSelection
+  let selection: UpdateRowState
 
   var body: some View {
     Rectangle()

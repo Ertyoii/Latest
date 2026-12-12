@@ -93,10 +93,6 @@ final class AppCommands {
     settings.sortOrder = order
   }
 
-  var sortOrder: AppListSettings.SortOptions {
-    settings.sortOrder
-  }
-
   var showInstalledUpdates: Bool {
     get { settings.showInstalledUpdates }
     set { settings.showInstalledUpdates = newValue }
@@ -111,8 +107,8 @@ final class AppCommands {
 struct LatestCommands: Commands {
   @Environment(\.openWindow) private var openWindow
   let appCommands: AppCommands
-  @ObservedObject var updatesViewModel: UpdatesListViewModel
-  @ObservedObject var updateCheckingService: UpdateCheckingService
+  let updatesViewModel: UpdatesListViewModel
+  let updateCheckingService: UpdateCheckingService
   let appUpdateController: AppUpdateController
 
   var body: some Commands {
@@ -157,7 +153,7 @@ struct LatestCommands: Commands {
           Button {
             appCommands.changeSortOrder(order)
           } label: {
-            if appCommands.sortOrder == order {
+            if updatesViewModel.preferences.sortOrder == order {
               Label(order.displayName, systemImage: "checkmark")
             } else {
               Text(order.displayName)
@@ -185,14 +181,14 @@ struct LatestCommands: Commands {
 
   private var showInstalledApps: Binding<Bool> {
     Binding(
-      get: { appCommands.showInstalledUpdates },
+      get: { updatesViewModel.preferences.showInstalled },
       set: { appCommands.showInstalledUpdates = $0 }
     )
   }
 
   private var showIgnoredApps: Binding<Bool> {
     Binding(
-      get: { appCommands.showIgnoredUpdates },
+      get: { updatesViewModel.preferences.showIgnored },
       set: { appCommands.showIgnoredUpdates = $0 }
     )
   }

@@ -1,5 +1,5 @@
 //
-//  DirectoryObserver.swift
+//  AppDirectory.swift
 //  Latest
 //
 //  Created by Max Langer on 02.01.18.
@@ -20,8 +20,8 @@ private let appDirectorySignposter = OSSignposter(
   category: "AppDiscoveryPerformance"
 )
 
-/// The folder listener listens for changes in the given directory and then runs the update checker on changes
-class AppDirectory: @unchecked Sendable {
+/// Collects one configured folder and tracks filesystem changes on its serial queue.
+final class AppDirectory: @unchecked Sendable {
   private struct CollectionRequest: Sendable {
     var notifyHandler: Bool
     var completions: [RefreshCompletion]
@@ -50,33 +50,81 @@ class AppDirectory: @unchecked Sendable {
   private var isCollectionScheduledOrRunning = false
   private var pendingCollectionRequest: CollectionRequest?
 
-  private var listener: DispatchSourceFileSystemObject?
+  private var listener: (path: String, source: DispatchSourceFileSystemObject)?
+  private var writeTimer: DispatchSourceTimer?
 
-  /// Opening a slow volume belongs on this directory's collection queue.
+  /// Open slow volumes on the collection queue. If a location is missing,
+  /// follow the closest available parent until the volume or folder returns.
   private func startListeningIfNeeded() {
-    guard listener == nil else { return }
-    let descriptor = open((url as NSURL).fileSystemRepresentation, O_EVTONLY)
-    guard descriptor != -1 else { return }
+    let target = url.path
+    var path = target
+    while listener?.path != path {
+      let descriptor = open(path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
+      if descriptor >= 0 {
+        listen(to: descriptor, path: path, isTarget: path == target)
+        return
+      }
+      guard errno == ENOENT || errno == ENOTDIR else { return }
+      let parent = (path as NSString).deletingLastPathComponent
+      guard !parent.isEmpty, parent != path else { return }
+      path = parent
+    }
+  }
 
+  private func listen(to descriptor: Int32, path: String, isTarget: Bool) {
     let source = DispatchSource.makeFileSystemObjectSource(
       fileDescriptor: descriptor,
       eventMask: [.write, .delete, .rename, .revoke],
       queue: collectionQueue)
 
-    source.setEventHandler { [weak self, weak source] in
-      let invalidationEvents: DispatchSource.FileSystemEvent = [.delete, .rename, .revoke]
-      if let source, !source.data.intersection(invalidationEvents).isEmpty {
-        source.cancel()
-        self?.listener = nil
+    if !isTarget {
+      // Close the race between a failed open and registration on its parent.
+      source.setRegistrationHandler { [weak self, weak source] in
+        guard let self, let source, self.listener?.source === source else { return }
+        self.checkForReconnection()
       }
-      self?.collectBundles()
     }
-    source.setCancelHandler {
-      close(descriptor)
+    source.setEventHandler { [weak self, weak source] in
+      guard let self, let source, self.listener?.source === source else { return }
+      let lostDirectory = !source.data.intersection([.delete, .rename, .revoke]).isEmpty
+      if lostDirectory {
+        source.cancel()
+        self.listener = nil
+      }
+      if !isTarget {
+        self.checkForReconnection()
+      } else if lostDirectory {
+        self.collectBundles()
+      } else {
+        self.scheduleWriteCollection()
+      }
     }
+    source.setCancelHandler { close(descriptor) }
 
-    listener = source
+    listener?.source.cancel()
+    listener = (path, source)
     source.activate()
+  }
+
+  /// Wait for files to settle before walking the entire folder. Reuse one
+  /// timer even when an installer streams hundreds of writes in a burst.
+  private func scheduleWriteCollection() {
+    let deadline = DispatchTime.now() + .milliseconds(250)
+    if let writeTimer {
+      writeTimer.schedule(deadline: deadline)
+      return
+    }
+    let timer = DispatchSource.makeTimerSource(queue: collectionQueue)
+    timer.setEventHandler { [weak self] in self?.collectBundles() }
+    writeTimer = timer
+    timer.schedule(deadline: deadline)
+    timer.activate()
+  }
+
+  private func checkForReconnection() {
+    startListeningIfNeeded()
+    // Unrelated writes in an ancestor must not trigger a collection.
+    if listener?.path == url.path { collectBundles() }
   }
 
   /// Initializes the class and resumes the listener automatically
@@ -101,7 +149,8 @@ class AppDirectory: @unchecked Sendable {
   }
 
   deinit {
-    listener?.cancel()
+    writeTimer?.cancel()
+    listener?.source.cancel()
   }
 
   /// Forces the directory contents to be read from disk.
@@ -118,11 +167,12 @@ class AppDirectory: @unchecked Sendable {
 
     collectionRequestLock.lock()
     if isCollectionScheduledOrRunning {
-      var pendingRequest =
-        pendingCollectionRequest ?? CollectionRequest(notifyHandler: false, completions: [])
-      pendingRequest.notifyHandler = pendingRequest.notifyHandler || request.notifyHandler
-      pendingRequest.completions.append(contentsOf: request.completions)
-      pendingCollectionRequest = pendingRequest
+      if pendingCollectionRequest == nil {
+        pendingCollectionRequest = request
+      } else {
+        if notifyHandler { pendingCollectionRequest?.notifyHandler = true }
+        if let completion { pendingCollectionRequest?.completions.append(completion) }
+      }
       collectionRequestLock.unlock()
       return
     }
@@ -136,6 +186,12 @@ class AppDirectory: @unchecked Sendable {
 
   private func performCollections(startingWith initialRequest: CollectionRequest) {
     var request = initialRequest
+    // A manual or post-install refresh can satisfy a pending write now.
+    if let writeTimer {
+      writeTimer.cancel()
+      self.writeTimer = nil
+      request.notifyHandler = true
+    }
 
     while true {
       let signpostID = appDirectorySignposter.makeSignpostID()

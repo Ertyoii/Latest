@@ -6,17 +6,15 @@ import SwiftUI
 
 /// One update-state subscription owns both the status dot and progress control.
 struct SidebarUpdateStatus: View {
-  let app: App
-  let selection: UpdateRowSelection
+  private var app: App { selection.app }
+  let selection: UpdateRowState
   let showsSupportStatus: Bool
   let updating: any AppUpdating
   @State private var observed: ObservedState?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private struct ObservationKey: Equatable {
-    let app: App.Bundle.Identifier
-    let version: Version
-    let updateAvailable: Bool
+    let app: ObjectIdentifier
     let service: ObjectIdentifier
   }
 
@@ -26,9 +24,7 @@ struct SidebarUpdateStatus: View {
   }
 
   private var key: ObservationKey {
-    ObservationKey(
-      app: app.identifier, version: app.version, updateAvailable: app.updateAvailable,
-      service: ObjectIdentifier(updating))
+    ObservationKey(app: ObjectIdentifier(app), service: ObjectIdentifier(updating))
   }
 
   private var presentation: UpdateActionPresentation {
@@ -108,8 +104,7 @@ struct SidebarUpdateStatus: View {
       }
     }
     .frame(width: 24, height: 24)
-    .task(id: key) {
-      let key = key
+    .task(id: key) { [app, key] in
       for await state in updating.states(for: app.identifier) {
         guard !Task.isCancelled else { return }
         let next = ObservedState(
@@ -122,7 +117,7 @@ struct SidebarUpdateStatus: View {
 
 private struct SidebarProgressButtonStyle: ButtonStyle {
   let fraction: Double?
-  let selection: UpdateRowSelection
+  let selection: UpdateRowState
   let cancellable: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 

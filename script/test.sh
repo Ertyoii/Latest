@@ -81,7 +81,8 @@ mkdir -p "$BUILD_DIR" "$MODULE_CACHE"
 
 run_lane() {
   local lane="$1" scheme='Latest' index
-  local arguments=() selected=false
+  local arguments=() selections=()
+  local result="$BUILD_DIR/Latest-Tests-$lane-$RUN_ID.xcresult"
   export TEST_RUNNER_LATEST_UI_TESTS=0 LATEST_UI_TESTS=0
   case "$lane" in
     unit) scheme='Latest Unit Tests' ;;
@@ -93,9 +94,9 @@ run_lane() {
   for index in "${!FILTERS[@]}"; do
     [[ " ${FILTER_LANES[index]} " == *" $lane "* ]] || continue
     arguments+=("${FILTERS[index]}")
-    [[ "${FILTERS[index]}" != -only-testing:* ]] || selected=true
+    [[ "${FILTERS[index]}" != -only-testing:* ]] || selections+=("${FILTERS[index]#*:}")
   done
-  if [[ "$HAS_SELECTION" == true && "$selected" == false ]]; then return 0; fi
+  if [[ "$HAS_SELECTION" == true && "${#selections[@]}" == 0 ]]; then return 0; fi
   [[ "$lane" != ui ]] || echo "UI tests open production windows and may take keyboard focus."
   echo "Running $lane tests (coverage=$COVERAGE)"
 
@@ -105,7 +106,7 @@ run_lane() {
     -configuration Debug \
     -destination 'platform=macOS' \
     -derivedDataPath "$DERIVED_DATA" \
-    -resultBundlePath "$BUILD_DIR/Latest-Tests-$lane-$RUN_ID.xcresult" \
+    -resultBundlePath "$result" \
     -disableAutomaticPackageResolution \
     -onlyUsePackageVersionsFromResolvedFile \
     CLANG_MODULE_CACHE_PATH="$MODULE_CACHE" \
@@ -119,6 +120,11 @@ run_lane() {
     -maximum-test-execution-time-allowance 120 \
     ${arguments[@]+"${arguments[@]}"} \
     test
+
+  if ((${#selections[@]})); then
+    xcrun xcresulttool get test-results tests --compact --path "$result" |
+      /usr/bin/python3 "$ROOT_DIR/script/check_test_selection.py" "${selections[@]}"
+  fi
 }
 
 for lane in "${LANES[@]}"; do

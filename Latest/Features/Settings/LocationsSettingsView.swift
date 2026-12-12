@@ -12,7 +12,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct LocationsSettingsView: View {
-  @ObservedObject var viewModel: SettingsViewModel
+  @Bindable var viewModel: SettingsViewModel
   @State private var showsDirectoryImporter = false
 
   var body: some View {
@@ -61,6 +61,17 @@ struct LocationsSettingsView: View {
 struct DirectoryLocationDetails: Equatable, Sendable {
   let isReachable: Bool
   let appCount: Int
+
+  @concurrent
+  static func load(for url: URL) async -> Self {
+    guard !Task.isCancelled, (try? url.checkResourceIsReachable()) == true else {
+      return Self(isReachable: false, appCount: 0)
+    }
+    // Use the latest completed discovery, including refreshes and removals.
+    let count =
+      BundleCollector.cachedBundleCount(at: url) ?? BundleCollector.collectBundles(at: url).count
+    return Self(isReachable: true, appCount: count)
+  }
 }
 
 enum DirectoryLocationPresentation {
@@ -90,7 +101,7 @@ struct DirectoryLocationsTable: View {
   init(
     urls: [URL],
     selection: Binding<URL?>,
-    loadDetails: @escaping DirectoryLocationDetailsLoader = DirectoryAppCountCache.shared.details
+    loadDetails: @escaping DirectoryLocationDetailsLoader = DirectoryLocationDetails.load
   ) {
     self.urls = urls
     _selection = selection
@@ -182,67 +193,5 @@ private struct DirectoryLocationRow: View {
     case .loaded(let details):
       return DirectoryLocationPresentation.accessibilityLabel(for: url, details: details)
     }
-  }
-}
-
-actor DirectoryAppCountCache {
-  static let shared = DirectoryAppCountCache()
-
-  private struct Entry {
-    let details: DirectoryLocationDetails
-    let expiresAt: Date
-    var lastAccessedAt: Date
-  }
-
-  private var entries = [URL: Entry]()
-  private var inFlightTasks = [URL: Task<DirectoryLocationDetails, Never>]()
-  private let lifetime: TimeInterval = 60
-  private let maximumEntryCount = 64
-
-  func details(for url: URL) async -> DirectoryLocationDetails {
-    let key = url.standardizedFileURL
-    let now = Date()
-    if var entry = entries[key], entry.expiresAt > now {
-      entry.lastAccessedAt = now
-      entries[key] = entry
-      return entry.details
-    }
-    entries[key] = nil
-
-    if let task = inFlightTasks[key] {
-      return await task.value
-    }
-
-    let task = Task.detached(priority: .utility) {
-      let isReachable = (try? key.checkResourceIsReachable()) == true
-      let count: Int
-      if let cachedCount = BundleCollector.cachedBundleCount(at: key) {
-        count = cachedCount
-      } else if isReachable {
-        count = BundleCollector.collectBundles(at: key).count
-      } else {
-        count = 0
-      }
-      return DirectoryLocationDetails(isReachable: isReachable, appCount: count)
-    }
-    inFlightTasks[key] = task
-
-    let details = await task.value
-    let storedAt = Date()
-    entries[key] = Entry(
-      details: details,
-      expiresAt: storedAt.addingTimeInterval(lifetime),
-      lastAccessedAt: storedAt
-    )
-    while entries.count > maximumEntryCount {
-      guard
-        let leastRecentlyUsedKey = entries.min(by: {
-          $0.value.lastAccessedAt < $1.value.lastAccessedAt
-        })?.key
-      else { break }
-      entries[leastRecentlyUsedKey] = nil
-    }
-    inFlightTasks[key] = nil
-    return details
   }
 }

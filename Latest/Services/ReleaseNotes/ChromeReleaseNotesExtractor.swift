@@ -7,11 +7,6 @@ enum ChromeReleaseNotesExtractor {
   static func chromeDesktopReleaseText(fromHTML html: String, version: String?, pageURL: URL)
     -> String?
   {
-    guard pageURL.host?.localizedCaseInsensitiveContains("chromereleases.googleblog.com") == true
-    else {
-      return nil
-    }
-
     let candidates = ReleaseNotesMarkup.versionCandidates(from: version).filter {
       $0.split(separator: ".", omittingEmptySubsequences: false).count >= 4
     }
@@ -65,28 +60,10 @@ enum ChromeReleaseNotesExtractor {
   }
 
   private static func chromeBloggerBodyMarkup(in html: String) -> String? {
-    var searchStart = html.startIndex
-    while let element = ReleaseNotesMarkup.nextHTMLElement(
-      in: html, tagName: "script", searchStart: searchStart)
-    {
-      let openingTag = String(html[element.range.lowerBound..<element.contentRange.lowerBound])
-      if openingTag.range(
-        of: #"type\s*=\s*['"]text/template['"]"#, options: [.regularExpression, .caseInsensitive])
-        != nil
-      {
-        return String(html[element.contentRange])
-      }
-
-      searchStart = element.range.upperBound
-    }
-
-    if let element = ReleaseNotesMarkup.nextHTMLElement(
-      in: html, tagName: "noscript", searchStart: html.startIndex)
-    {
-      return String(html[element.contentRange])
-    }
-
-    return nil
+    let template = ReleaseNotesMarkup.firstElement(
+      in: html, tag: .script, withAttribute: ("type", "text/template"))
+    let body = template ?? ReleaseNotesMarkup.firstElement(in: html, tag: .noscript)
+    return body.map { String(html[$0.contentRange]) }
   }
 
   private static func chromeDesktopReleaseText(

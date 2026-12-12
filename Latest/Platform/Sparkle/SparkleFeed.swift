@@ -34,12 +34,8 @@ enum SparkleFeed {
       return feedURL
     } else {  // Maybe the app is built using DevMate
       // Check for the DevMate framework
-      let frameworksURL = bundleURL.appendingPathComponent("Contents").appendingPathComponent(
-        "Frameworks")
-      guard FileManager.default.fileExists(atPath: frameworksURL.path) else {
-        return nil
-      }
-
+      let frameworksURL = bundleURL.appending(
+        path: "Contents/Frameworks", directoryHint: .isDirectory)
       let frameworks = try? FileManager.default.contentsOfDirectory(atPath: frameworksURL.path)
       if !(frameworks?.contains(where: { $0.contains("DevMateKit") }) ?? false) {
         return nil
@@ -84,7 +80,7 @@ extension String {
 
   /// Returns the string with quotation marks trimmed.
   fileprivate var unquoted: String {
-    return NSString(string: self).trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+    trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
   }
 
 }

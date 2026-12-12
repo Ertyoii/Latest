@@ -19,22 +19,12 @@ APP_BENCHMARK name=selection_to_render_disk p95_ms=1
 APP_BENCHMARK name=selection_to_render_cold p95_ms=1
 APP_MEMORY name=repeated_selection delta_bytes=100
 """
-COMPLEXITY = """\
-BENCHMARK name=app_data_store_update_batch p95_ms=1
-BENCHMARK name=update_result_acceptance_overlap p95_ms=1
-BENCHMARK name=app_list_snapshot_build_and_lookup p95_ms=1
-BENCHMARK name=app_list_search_refilter p95_ms=1
-BENCHMARK name=app_list_search_full_rebuild p95_ms=2
-BENCHMARK name=version_comparison_repeated_parse p95_ms=1
-BENCHMARK name=release_notes_markup_parse_and_render p95_ms=1
-BENCHMARK name=release_notes_persistent_cache_read p95_ms=1
-BENCHMARK name=update_repository_catalog_decode p95_ms=2
-BENCHMARK name=update_repository_compact_index_decode p95_ms=1
-BENCHMARK name=update_repository_entry_metadata_and_matching p95_ms=1
-BENCHMARK name=update_repository_lazy_metadata_and_matching p95_ms=1
-BENCHMARK name=bundle_collection_path_filtering p95_ms=1
-BENCHMARK name=update_check_scheduler_fixture p95_ms=1
-"""
+CONTROLS = {"app_list_search_full_rebuild", "update_repository_catalog_decode"}
+COMPLEXITY = "BENCHMARK_CONFIGURATION configuration=Release samples=30\n" + "".join(
+    f"BENCHMARK name={name} p95_ms={2 if name in CONTROLS else 1} "
+    f"iterations=30 checksum={work * 30} min_ms=0.5 median_ms=1 avg_ms=1 max_ms=50\n"
+    for name, work in gates.COMPLEXITY_WORK_PER_SAMPLE.items()
+)
 
 
 class BenchmarkGateTest(unittest.TestCase):
@@ -74,6 +64,47 @@ class BenchmarkGateTest(unittest.TestCase):
     def test_duplicate_measurements_are_errors(self):
         with self.assertRaises(ValueError):
             self.check(APP + APP.splitlines()[0])
+        with self.assertRaises(ValueError):
+            self.check(APP.replace("p50_ms=1", "p50_ms=1 p50_ms=2"))
+
+    def test_complexity_comparison_rejects_unpaired_or_different_work(self):
+        self.baseline.write_text(COMPLEXITY)
+        self.report.write_text(COMPLEXITY.replace("median_ms=1", "median_ms=0.75"))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            gates.compare_complexity([self.baseline], [self.report])
+        self.assertIn("-25.00%", output.getvalue())
+        # The leading result can arrive over 2,000 times faster and still take time.
+        self.report.write_text(COMPLEXITY.replace(
+            "min_ms=0.5 median_ms=1", "min_ms=0.0004 median_ms=0.00049", 1))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            gates.compare_complexity([self.baseline], [self.report])
+        self.assertIn("-99.95%", output.getvalue())
+        with self.assertRaises(ValueError):
+            gates.compare_complexity([self.baseline, self.report], [self.report])
+        with self.assertRaises(ValueError):
+            gates.compare_complexity([self.baseline], [self.baseline])
+        self.report.write_text(COMPLEXITY + COMPLEXITY.splitlines()[1].replace(
+            "app_data_store_update_batch", "extra_work"))
+        with self.assertRaises(ValueError):
+            gates.compare_complexity([self.baseline], [self.report])
+
+    def test_partial_or_incomparable_workloads_cannot_pass_as_faster(self):
+        for report in (
+            COMPLEXITY.replace("configuration=Release", "configuration=Debug"),
+            COMPLEXITY.replace("iterations=30", "iterations=29", 1),
+            COMPLEXITY.replace("checksum=15000", "checksum=14999"),
+            COMPLEXITY.replace("checksum=7500", "checksum=0"),
+            COMPLEXITY.replace("checksum=30000", "checksum=nan", 1),
+            COMPLEXITY.replace("checksum=73140", "checksum=73139", 1),
+            COMPLEXITY.replace("checksum=30000", "checksum=30", 1),
+            COMPLEXITY.replace("app_list_search_typing", "unexpected_fixture"),
+            COMPLEXITY.replace("median_ms=1", "median_ms=5", 1),
+            COMPLEXITY.replace("avg_ms=1", "avg_ms=nan", 1),
+            COMPLEXITY.replace("min_ms=0.5", "min_ms=3", 1),
+            COMPLEXITY.replace("max_ms=50", "max_ms=0.5", 1),
+        ):
+            with self.subTest(report=report), self.assertRaises(ValueError):
+                self.check(report, "complexity")
 
     def test_absolute_and_relative_budgets_are_enforced(self):
         self.assertFalse(self.check(APP.replace(

@@ -29,11 +29,10 @@ final class ToolbarInteractionTest: XCTestCase {
         case "zero":
           service.updateChecker(coordinator, didStartCheckingApps: 4, generation: 1)
         case "quarter":
-          service.updateChecker(coordinator, didCheckApp: LocalUATFixture.apps[0])
+          service.updateChecker(coordinator, didCheckApps: [LocalUATFixture.apps[0]], generation: 1)
         case "three-quarters":
-          for app in LocalUATFixture.apps[1...2] {
-            service.updateChecker(coordinator, didCheckApp: app)
-          }
+          service.updateChecker(
+            coordinator, didCheckApps: Array(LocalUATFixture.apps[1...2]), generation: 1)
         default: service.updateCheckerDidFinishCheckingForUpdates(coordinator, generation: 1)
         }
         try await Task.sleep(for: .milliseconds(350))

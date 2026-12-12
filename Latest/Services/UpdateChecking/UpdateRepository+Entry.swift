@@ -13,7 +13,7 @@ extension UpdateRepository {
 
   /// Represents one application within the repository.
   struct Entry: Decodable {
-    struct CompactRecord: Codable, Sendable {
+    struct CompactRecord: Equatable, Sendable {
       let token: String
       let rawVersion: String
       let urlString: String?
@@ -125,15 +125,6 @@ extension UpdateRepository {
       }
 
       private func makeReleaseNotes(version: Version) -> App.Update.ReleaseNotes? {
-        let url = urlString.flatMap { URL(string: $0) }
-        let homepage = homepageString.flatMap { URL(string: $0) }
-        let genericMetadataHTML = Entry.genericMetadataHTML(
-          version: version,
-          names: names,
-          token: token,
-          desc: desc,
-          homepage: homepage
-        )
         if let catalogReleaseNotes = ReleaseNotesSourceCatalog.releaseNotes(
           forHomebrewToken: token,
           version: version
@@ -141,13 +132,17 @@ extension UpdateRepository {
           return catalogReleaseNotes
         }
 
+        let url = urlString.flatMap { URL(string: $0) }
+        let homepage = homepageString.flatMap { URL(string: $0) }
         if let githubReleaseURL = Entry.githubReleaseURL(fromDownloadURL: url)
           ?? Entry.githubReleaseURL(fromHomepage: homepage)
         {
           return .githubRelease(apiURL: githubReleaseURL, fallbackHTML: nil)
         }
 
-        return genericMetadataHTML.map { .genericMetadata(string: $0) }
+        return Entry.genericMetadataHTML(
+          version: version, names: names, token: token, desc: desc, homepage: homepage
+        ).map { .genericMetadata(string: $0) }
       }
     }
 
@@ -236,17 +231,15 @@ extension UpdateRepository {
       token = try container.decode(String.self, forKey: .token)
 
       // Artifacts: Contains application names and bundle identifiers.
-      let artifacts = try container.decode([FailableDecodable<Artifact>].self, forKey: .artifacts)
-        .reduce(into: (names: [String](), identifiers: [String]())) { result, artifactWrapper in
-          guard let artifact = artifactWrapper.base else {
-            return
-          }
-
-          result.names.append(contentsOf: artifact.names)
-          result.identifiers.append(contentsOf: artifact.identifiers)
-        }
-      bundleIdentifiers = Set(artifacts.identifiers)
-      let artifactNames = Set(artifacts.names)
+      var artifacts = try container.nestedUnkeyedContainer(forKey: .artifacts)
+      var artifactNames = Set<String>()
+      var identifiers = Set<String>()
+      while !artifacts.isAtEnd {
+        let artifact = try artifacts.decode(Artifact.self)
+        artifactNames.formUnion(artifact.names)
+        identifiers.formUnion(artifact.identifiers)
+      }
+      bundleIdentifiers = identifiers
 
       if artifactNames.isEmpty, !bundleIdentifiers.isEmpty {
         let displayNames = try container.decodeIfPresent([String].self, forKey: .names) ?? []
@@ -297,7 +290,7 @@ extension UpdateRepository {
 
     /// Whether the cask represents the default stable channel.
     var isStableRelease: Bool {
-      return !token.contains("@")
+      return !token.utf8.contains(UInt8(ascii: "@"))
     }
 
   }
@@ -317,13 +310,13 @@ extension UpdateRepository.Entry {
     let owner = components[1]
     let repository = components[2]
     if components[4] == "latest", components[5] == "download" {
-      return URL(string: "https://api.github.com/repos/\(owner)/\(repository)/releases/latest")
+      return ReleaseNotesRemote.githubReleaseAPIURL(owner: owner, repository: repository)
     }
 
-    guard components[4] == "download" else { return nil }
+    guard components[4] == "download", components.count >= 7 else { return nil }
 
-    let tag = components[5]
-    return URL(string: "https://api.github.com/repos/\(owner)/\(repository)/releases/tags/\(tag)")
+    let tag = components.dropFirst(5).dropLast().joined(separator: "/")
+    return ReleaseNotesRemote.githubReleaseAPIURL(owner: owner, repository: repository, tag: tag)
   }
 
   fileprivate static func githubReleaseURL(fromHomepage homepage: URL?) -> URL? {
@@ -334,9 +327,9 @@ extension UpdateRepository.Entry {
     guard components.count == 2 else { return nil }
 
     let owner = components[0]
-    let repository = components[1].replacingOccurrences(of: ".git", with: "")
-    guard !owner.isEmpty, !repository.isEmpty else { return nil }
-    return URL(string: "https://api.github.com/repos/\(owner)/\(repository)/releases/latest")
+    let name = components[1]
+    let repository = name.hasSuffix(".git") ? String(name.dropLast(4)) : name
+    return ReleaseNotesRemote.githubReleaseAPIURL(owner: owner, repository: repository)
   }
 
   fileprivate static func genericMetadataHTML(
@@ -397,10 +390,10 @@ extension UpdateRepository.Entry {
   fileprivate struct Artifact: Decodable {
 
     /// Possible application names.
-    let names: Set<String>
+    let names: [String]
 
     /// Possible bundle identifiers.
-    let identifiers: Set<String>
+    let identifiers: [String]
 
     private enum CodingKeys: String, CodingKey {
       /// Contains application names
@@ -417,38 +410,61 @@ extension UpdateRepository.Entry {
       case uninstall
     }
 
-    init(from decoder: Decoder) throws {
-      let container = try decoder.container(keyedBy: CodingKeys.self)
-
+    init(from decoder: Decoder) {
+      // Casks can contain nulls and script steps alongside file artifacts.
+      guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
+        names = []
+        identifiers = []
+        return
+      }
       var names = [String]()
       var identifiers = [String]()
-      var identifierPaths = [String]()
 
-      // App names.
-      if let appNames = try? Self.decodeAppNames(container) {
+      // Most artifacts only have one of these keys. A missing key is routine,
+      // so avoid constructing and throwing a DecodingError for every other one.
+      if container.contains(.app), let appNames = try? Self.decodeAppNames(container) {
         names.append(contentsOf: appNames)
       }
-
-      // Extract everything else.
-      identifierPaths.append(contentsOf: (try? Self.decodeZap(container)) ?? [])
-      if let uninstall = try? Self.decodeUninstall(container) {
+      if container.contains(.zap), let paths = try? Self.decodeZap(container) {
+        for path in paths { Self.appendIdentifiers(from: path, to: &identifiers) }
+      }
+      if container.contains(.uninstall), let uninstall = try? Self.decodeUninstall(container) {
         names.append(contentsOf: uninstall.names)
         identifiers.append(contentsOf: uninstall.identifiers)
       }
 
-      self.names = Set(names)
-      self.identifiers = Set(
-        identifiers
-          + identifierPaths.flatMap { path in
-            let string = path as NSString
-            guard !string.pathExtension.isEmpty else { return [String]() }
-            let identifier = string.lastPathComponent
-            return [identifier, (identifier as NSString).deletingPathExtension]
-          })
+      self.names = names
+      self.identifiers = identifiers
 
     }
 
     // MARK: - Decoding
+
+    /// Most cleanup paths are simple ASCII identifiers or plists. Split
+    /// those once, leaving unusual extensions and paths to Foundation.
+    private static func appendIdentifiers(from path: String, to identifiers: inout [String]) {
+      let bytes = path.utf8
+      if path.isContiguousUTF8, path.utf8Span.isKnownASCII, bytes.last != UInt8(ascii: "/") {
+        let start =
+          bytes.lastIndex(of: UInt8(ascii: "/")).map { bytes.index(after: $0) } ?? bytes.startIndex
+        guard let dot = bytes[start...].lastIndex(of: UInt8(ascii: ".")), dot > start else {
+          return
+        }
+        let suffix = bytes[bytes.index(after: dot)...]
+        if !suffix.isEmpty,
+          suffix.allSatisfy({ (48...57).contains($0) || (97...122).contains($0 | 0x20) })
+        {
+          identifiers.append(String(path[start...]))
+          identifiers.append(String(path[start..<dot]))
+          return
+        }
+      }
+      let string = path as NSString
+      guard !string.pathExtension.isEmpty else { return }
+      let identifier = string.lastPathComponent
+      identifiers.append(identifier)
+      identifiers.append((identifier as NSString).deletingPathExtension)
+    }
 
     private static func decodeAppNames(_ container: KeyedDecodingContainer<CodingKeys>) throws
       -> [String]
@@ -460,12 +476,10 @@ extension UpdateRepository.Entry {
       var appContainer = try container.nestedUnkeyedContainer(forKey: .app)
       var names: [String] = []
       while !appContainer.isAtEnd {
-        do {
-          let target = try appContainer.decode(Target.self)
-          names.append(target.target)
-        } catch {
-          let stringValue = try appContainer.decode(String.self)
+        if let stringValue = try? appContainer.decode(String.self) {
           names.append(stringValue)
+        } else {
+          names.append(try appContainer.decode(Target.self).target)
         }
       }
 
@@ -507,9 +521,8 @@ extension UpdateRepository.Entry {
       // Try to get application names
       let names: [String] =
         (try? uninstallContainer.decodeVariable(String.self, forKey: .delete))?.compactMap { path in
-          let url = URL(fileURLWithPath: path)
-          guard url.pathExtension == "app" else { return nil }
-          return url.lastPathComponent
+          let item = (path as NSString).lastPathComponent
+          return item.hasSuffix(".app") && item != ".app" ? item : nil
         } ?? []
 
       // Try to get bundle identifiers
@@ -532,16 +545,9 @@ extension KeyedDecodingContainer {
   fileprivate func decodeVariable<T>(_ type: T.Type, forKey key: KeyedDecodingContainer<K>.Key)
     throws -> [T] where T: Decodable
   {
-    var value: [T] = []
-    do {
-      // Attempt to decode single object.
-      let identifier = try decode(T.self, forKey: key)
-      value.append(identifier)
-    } catch {
-      // Must be an array now.
-      value = try decode([T].self, forKey: key)
-    }
-    return value
+    guard contains(key) else { return [] }
+    if let value = try? decode(T.self, forKey: key) { return [value] }
+    return try decode([T].self, forKey: key)
   }
 
 }

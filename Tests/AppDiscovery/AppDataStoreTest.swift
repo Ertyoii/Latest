@@ -33,14 +33,43 @@ final class AppDataStoreTest: XCTestCase {
   }
 
   @MainActor
+  func testIgnoreDuringProviderBurstPublishesTheLatestResultInOneSnapshot() async throws {
+    let suite = "PendingIgnore.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = AppDataStore(userDefaults: defaults)
+    let bundle = makeBundle(versionNumber: "1", at: URL(fileURLWithPath: "/tmp/Click.app"))
+    var stream = store.updates().makeAsyncIterator()
+    _ = await stream.next()
+    store.set(appBundles: [bundle], checkingGeneration: 1)
+    _ = await stream.next()
+    let first = try XCTUnwrap(store.accept(.failure(URLError(.timedOut)), for: bundle))
+    let initial = await stream.next()
+    XCTAssertTrue(initial?.apps.first === first)
+
+    let newest = makeUpdate(
+      for: bundle, remoteVersion: Version(versionNumber: "2", buildNumber: nil))
+    _ = store.accept(.success(newest), for: bundle)
+    store.setIgnoredState(true, for: first)
+    let combined = await stream.next()
+    XCTAssertEqual(combined?.checkingGeneration, 1)
+    XCTAssertTrue(combined?.apps.first?.isIgnored == true)
+    XCTAssertEqual(combined?.apps.first?.remoteVersion?.versionNumber, "2")
+    XCTAssertNil(combined?.apps.first?.error)
+    store.finishUpdateCheck(generation: 1)
+    let final = await stream.next()
+    XCTAssertNil(final?.checkingGeneration)
+    XCTAssertTrue(final?.apps.first === combined?.apps.first)
+  }
+
+  @MainActor
   func testScanCompletionConsumesPendingPublicationWithoutDroppingLaterChanges() async throws {
     let store = AppDataStore()
     let url = URL(fileURLWithPath: "/tmp/Completion.app")
     let bundle = makeBundle(versionNumber: "1", at: url)
     var iterator = store.updates().makeAsyncIterator()
     _ = await iterator.next()
-    store.beginUpdateCheck(generation: 1)
-    store.set(appBundles: [bundle])
+    store.set(appBundles: [bundle], checkingGeneration: 1)
     let discovery = await iterator.next()
     XCTAssertEqual(discovery?.checkingGeneration, 1)
 
@@ -65,8 +94,7 @@ final class AppDataStoreTest: XCTestCase {
     let store = AppDataStore(userDefaults: defaults)
     let first = makeBundle(versionNumber: "1", at: URL(fileURLWithPath: "/tmp/First.app"))
     let second = makeBundle(versionNumber: "1", at: URL(fileURLWithPath: "/tmp/Second.app"))
-    store.beginUpdateCheck(generation: 1)
-    store.set(appBundles: [first, second])
+    store.set(appBundles: [first, second], checkingGeneration: 1)
     let result = try XCTUnwrap(
       store.accept(
         .success(
@@ -83,8 +111,7 @@ final class AppDataStoreTest: XCTestCase {
       current?.apps.first(where: { $0.identifier == first.identifier })?.remoteVersion?
         .versionNumber, "2")
     XCTAssertNil(current?.apps.first(where: { $0.identifier == second.identifier })?.remoteVersion)
-    store.beginUpdateCheck(generation: 2)
-    store.set(appBundles: [second])
+    store.set(appBundles: [second], checkingGeneration: 2)
     store.finishUpdateCheck(generation: 1)
     var replacementIterator = store.updates().makeAsyncIterator()
     let replacement = await replacementIterator.next()
@@ -214,6 +241,52 @@ final class AppDataStoreTest: XCTestCase {
       Set(userDefaults.stringArray(forKey: "IgnoredAppsKey") ?? []),
       Set([initialBundle.bundleIdentifier])
     )
+    let replacement = App.Bundle(
+      version: refreshedBundle.version, name: "Replacement",
+      bundleIdentifier: "test.replacement", fileURL: appURL, source: .sparkle)
+    XCTAssertFalse(store.set(nil, for: replacement).isIgnored)
+  }
+
+  func testDefaultsObserverCanReadTheChangedRowAndIgnoreAnotherCopyDuringSave() throws {
+    let suite = "Latest.IgnoreObserver.\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = AppDataStore(userDefaults: defaults)
+    let first = store.set(
+      appBundle: makeBundle(versionNumber: "1", at: URL(filePath: "/tmp/First.app")))
+    let second = store.set(
+      appBundle: makeBundle(versionNumber: "1", at: URL(filePath: "/tmp/Second.app")))
+    let observer = NotificationCenter.default.addObserver(
+      forName: UserDefaults.didChangeNotification, object: defaults, queue: nil
+    ) { _ in
+      XCTAssertTrue(store.app(at: first.identifier)?.isIgnored == true)
+      store.setIgnoredState(true, for: second)
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+
+    store.setIgnoredState(true, for: first)
+
+    XCTAssertTrue(store.apps.allSatisfy(\.isIgnored))
+    XCTAssertEqual(
+      Set(defaults.stringArray(forKey: "IgnoredAppsKey") ?? []),
+      [first.bundleIdentifier, second.bundleIdentifier])
+  }
+
+  func testConcurrentIgnoreChangesPersistTheCompleteSet() throws {
+    let suite = "Latest.IgnoreConcurrent.\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = AppDataStore(userDefaults: defaults)
+    let apps = (0..<50).map { index in
+      store.set(
+        appBundle: makeBundle(versionNumber: "1", at: URL(filePath: "/tmp/Concurrent\(index).app")))
+    }
+    DispatchQueue.concurrentPerform(iterations: apps.count) { index in
+      store.setIgnoredState(true, for: apps[index])
+    }
+    XCTAssertTrue(store.apps.allSatisfy(\.isIgnored))
+    XCTAssertEqual(
+      Set(defaults.stringArray(forKey: "IgnoredAppsKey") ?? []), Set(apps.map(\.bundleIdentifier)))
   }
 
   func testBulkRefreshReplacesVersionsAndRemovesMissingApps() {
@@ -279,14 +352,16 @@ final class AppDataStoreTest: XCTestCase {
     store.setIgnoredState(true, for: stale)
     XCTAssertTrue(store.apps.allSatisfy(\.isIgnored))
     XCTAssertTrue(store.updatableApps.isEmpty)
+    XCTAssertEqual(store.updateCounts.builtIn, 0)
     let sibling = try XCTUnwrap(store.apps.first { $0.identifier == bundles[1].identifier })
     store.setIgnoredState(true, for: sibling)
+    XCTAssertTrue(store.app(at: sibling.identifier) === sibling)
     store.setIgnoredState(false, for: stale)
     XCTAssertTrue(store.apps.allSatisfy { !$0.isIgnored })
     XCTAssertEqual(store.updatableApps.count, 2)
+    XCTAssertEqual(store.updateCounts.builtIn, 2)
 
-    store.beginUpdateCheck(generation: 1)
-    store.set(appBundles: [bundles[1]])
+    store.set(appBundles: [bundles[1]], checkingGeneration: 1)
     // The visible settled row may outlive its entry in the current discovery set.
     store.setIgnoredState(true, for: stale)
     XCTAssertEqual(store.apps.map(\.identifier), [bundles[1].identifier])
@@ -319,6 +394,75 @@ final class AppDataStoreTest: XCTestCase {
 }
 
 final class AppDirectoryTest: XCTestCase {
+  func testDirectoryWriteBurstPublishesTheLastChangeWithoutWalkingForEachEvent() async throws {
+    let directoryURL = FileManager.default.temporaryDirectory.appending(
+      component: UUID().uuidString, directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directoryURL) }
+
+    let scans = Mutex([Int]())
+    let ready = expectation(description: "Directory is being observed")
+    let complete = expectation(description: "Collected the final write")
+    complete.assertForOverFulfill = false
+    let fileCount = 20
+    let directory = AppDirectory(
+      url: directoryURL, notifyOnInitialCollection: false,
+      initialCollectionCompletion: { ready.fulfill() },
+      bundleCollector: { url in
+        let files = try? FileManager.default.contentsOfDirectory(atPath: url.path)
+        scans.withLock { $0.append(files?.count ?? -1) }
+        return []
+      },
+      updateHandler: {
+        if scans.withLock({ $0.last == fileCount }) { complete.fulfill() }
+      })
+    defer { withExtendedLifetime(directory) {} }
+    await fulfillment(of: [ready], timeout: 2)
+    for index in 0..<fileCount {
+      try Data().write(to: directoryURL.appending(component: "staged-\(index)"))
+      // Let the filesystem deliver individual write events between files.
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    await fulfillment(of: [complete], timeout: 3)
+    let counts = scans.withLock { $0 }
+    XCTAssertEqual(counts.first, 0)
+    XCTAssertEqual(counts.last, fileCount)
+    XCTAssertLessThan(counts.count, fileCount / 2)
+  }
+
+  func testMissingLocationBecomesLiveAndReattachesAfterRename() throws {
+    let fs = FileManager.default
+    let root = fs.temporaryDirectory.appending(
+      component: UUID().uuidString, directoryHint: .isDirectory)
+    try fs.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fs.removeItem(at: root) }
+    let source = root.appending(component: "Staging", directoryHint: .isDirectory)
+    let volume = root.appending(component: "Volume", directoryHint: .isDirectory)
+    let location = volume.appending(component: "Apps", directoryHint: .isDirectory)
+    try writeAppBundle(at: source.appending(path: "Apps/Editor.app"), versionNumber: "1.0")
+    let replacement = root.appending(component: "Replacement", directoryHint: .isDirectory)
+    try writeAppBundle(at: replacement.appending(component: "Editor.app"), versionNumber: "2.0")
+
+    let changed = DispatchSemaphore(value: 0)
+    let directory = AppDirectory(url: location) { changed.signal() }
+    XCTAssertEqual(changed.wait(timeout: .now() + 2), .success)
+    XCTAssertTrue(directory.bundles.isEmpty)
+
+    func observed(_ expected: String?) -> Bool {
+      let deadline = DispatchTime.now() + 3
+      while directory.bundles.first?.version.versionNumber != expected {
+        guard changed.wait(timeout: deadline) == .success else { return false }
+      }
+      return true
+    }
+    try fs.moveItem(at: source, to: volume)
+    guard observed("1.0") else { return XCTFail("Did not discover the newly available folder") }
+    try fs.moveItem(at: location, to: source)
+    guard observed(nil) else { return XCTFail("Kept apps from the renamed folder") }
+    try fs.moveItem(at: replacement, to: location)
+    XCTAssertTrue(observed("2.0"), "Did not reattach to the original location")
+  }
+
   func testProcessWideCollectionCoordinatorCoalescesSameDirectory() {
     let collectionStarted = DispatchSemaphore(value: 0)
     let allowCollectionToFinish = DispatchSemaphore(value: 0)
@@ -390,6 +534,24 @@ final class AppDirectoryTest: XCTestCase {
     finishOldScan.signal()
     wait(for: [finished], timeout: 2)
     XCTAssertEqual(invocations.withLock { $0 }, 2)
+  }
+
+  func testSettingsReadsTheCurrentScanAndClearsCountsAfterUnmount() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try writeAppBundle(at: directory.appending(component: "First.app"), versionNumber: "1.0")
+    let first = await DirectoryLocationDetails.load(for: directory)
+    XCTAssertEqual(first, DirectoryLocationDetails(isReachable: true, appCount: 1))
+    BundleCollector.invalidateCollection(at: directory)
+    XCTAssertNil(BundleCollector.cachedBundleCount(at: directory))
+    try writeAppBundle(at: directory.appending(component: "Second.app"), versionNumber: "1.0")
+    XCTAssertEqual(BundleCollector.collectBundles(at: directory).count, 2)
+    let updated = await DirectoryLocationDetails.load(for: directory)
+    XCTAssertEqual(updated, DirectoryLocationDetails(isReachable: true, appCount: 2))
+    try FileManager.default.removeItem(at: directory)
+    let unavailable = await DirectoryLocationDetails.load(for: directory)
+    XCTAssertEqual(unavailable, DirectoryLocationDetails(isReachable: false, appCount: 0))
   }
 
   func testRefreshRecollectsBundleVersionFromDisk() throws {
@@ -538,16 +700,16 @@ extension AppDataStoreTest {
     XCTAssertEqual(Set(store.apps.map(\.identifier)), Set(bundles.map(\.identifier)))
   }
 
-  func testCountPredicateCanReadStoreWithoutDeadlocking() {
+  func testExternalUpdateCountsForTheBadgeButNotUpdateAll() {
     let store = AppDataStore()
     let bundle = makeBundle(versionNumber: "1.0", at: URL(fileURLWithPath: "/tmp/Reentrant.app"))
     _ = store.set(
       .success(
         makeUpdate(for: bundle, remoteVersion: Version(versionNumber: "2.0", buildNumber: nil))),
       for: bundle)
-    XCTAssertEqual(
-      store.countOfAvailableUpdates { app in
-        store.apps.contains(app)
-      }, 1)
+    let counts = store.updateCounts
+    XCTAssertEqual(counts.total, 1)
+    XCTAssertEqual(counts.builtIn, 0)
+    XCTAssertTrue(store.updatableApps.isEmpty)
   }
 }

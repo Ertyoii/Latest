@@ -31,6 +31,7 @@ enum ReleaseNotesSourceCatalog {
   private struct State: Sendable {
     var index: Index
     var revision: UInt64
+    var refreshID: UInt64 = 0
   }
 
   private static let logger = Logger(
@@ -65,24 +66,50 @@ enum ReleaseNotesSourceCatalog {
   }
 
   @discardableResult
-  static func refresh(client: SignedReleaseNotesCatalogClient? = nil) async -> UInt64 {
+  @concurrent
+  static func refresh(configuration: SignedReleaseNotesCatalogClient.Configuration = .live()) async
+    -> UInt64
+  {
+    // The initial index already contains the bundled catalog. Warm it on this
+    // worker without invalidating every selected release when refresh is off.
+    guard configuration.isEnabled else {
+      return state.withLock { state in
+        if !Task.isCancelled { state.refreshID &+= 1 }
+        return state.revision
+      }
+    }
+    return await refresh(
+      client: SignedReleaseNotesCatalogClient(
+        configuration: configuration, bundledCatalogData: bundledData, cache: .live()))
+  }
+
+  @discardableResult
+  @concurrent
+  static func refresh(client: SignedReleaseNotesCatalogClient) async -> UInt64 {
     guard !bundledData.isEmpty else {
       logger.error("Bundled release-notes catalog is unavailable")
       return revision
     }
 
+    guard !Task.isCancelled else { return revision }
+    let requestID = state.withLock { state in
+      state.refreshID &+= 1
+      return state.refreshID
+    }
     do {
-      let client =
-        client
-        ?? SignedReleaseNotesCatalogClient(
-          configuration: .live(), bundledCatalogData: bundledData, cache: .live())
-      let loaded = try await client.load()
-      guard !Task.isCancelled else { return revision }
-      let revision = state.withLock { state in
-        state.index = Index(document: loaded.document)
-        state.revision &+= 1
-        return state.revision
+      let loaded = try await client.load { state.withLock { $0.refreshID == requestID } }
+      guard !Task.isCancelled, state.withLock({ $0.refreshID == requestID }) else {
+        return revision
       }
+      let index = Index(document: loaded.document)
+      guard
+        let revision = state.withLock({ state -> UInt64? in
+          guard state.refreshID == requestID, !Task.isCancelled else { return nil }
+          state.index = index
+          state.revision &+= 1
+          return state.revision
+        })
+      else { return Self.revision }
       await MainActor.run {
         NotificationCenter.default.post(name: didRefreshNotification, object: nil)
       }
@@ -225,8 +252,8 @@ enum ReleaseNotesSourceCatalog {
     }
 
     guard let version = remoteVersion.versionNumber,
-      let apiURL = URL(
-        string: "https://api.github.com/repos/waydabber/BetterDisplay/releases/tags/v\(version)")
+      let apiURL = ReleaseNotesRemote.githubReleaseAPIURL(
+        owner: "waydabber", repository: "BetterDisplay", tag: "v\(version)")
     else {
       return nil
     }

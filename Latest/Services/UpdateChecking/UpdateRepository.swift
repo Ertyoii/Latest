@@ -35,78 +35,60 @@ final class UpdateRepository: Sendable {
 
   private static let reusableRepositories = UpdateRepositoryReuseCache()
 
-  /// Queue on which requests will be handled.
-  private let queue = DispatchQueue(label: "repositoryQueue")
+  struct Catalog: Sendable {
+    fileprivate let matcher: EntryMatcher
+    let expiresAt: Date
 
-  private let dataSource = RemoteDataSource()
-
-  // MARK: - Init
-
-  let fetchCompletedGroup = DispatchGroup()
-
-  fileprivate let createdAt = Date.timeIntervalSinceReferenceDate
-
-  private struct State {
-    var finalizeHandler: (@Sendable (UpdateRepository, Bool) -> Void)?
-    var pendingRequests: [@Sendable () -> Void]? = []
-    var entryMatcher = EntryMatcher(entries: [], unsupportedBundleIdentifiers: [])
-    var loadedURLTypes = Set<RemoteURL>()
-  }
-  private let state: Mutex<State>
-
-  fileprivate init(finalizeHandler: (@Sendable (UpdateRepository, Bool) -> Void)? = nil) {
-    self.state = Mutex(State(finalizeHandler: finalizeHandler))
-
-    fetchCompletedGroup.enter()
-    fetchCompletedGroup.notify(queue: .main) { [weak self] in
-      self?.finalize()
+    init(entries: [Entry], unsupportedBundleIdentifiers: Set<String>, expiresAt: Date) {
+      matcher = EntryMatcher(
+        entries: entries, unsupportedBundleIdentifiers: unsupportedBundleIdentifiers)
+      self.expiresAt = expiresAt
     }
   }
 
-  /// Returns a new repository with up to date update information.
+  typealias Loader = @Sendable () async -> Catalog
+
+  private enum State: Sendable {
+    case loading(Task<Catalog, Error>)
+    case ready(Catalog)
+  }
+
+  private let state = Mutex<State?>(nil)
+
+  fileprivate init(load: @escaping Loader) {
+    state.withLock { state in
+      state = .loading(
+        Task { [weak self] in
+          let catalog = await load()
+          self?.state.withLock { $0 = .ready(catalog) }
+          return catalog
+        })
+    }
+  }
+
   static func newRepository() -> UpdateRepository {
     reusableRepositories.repository()
   }
 
-  // MARK: - Accessors
-
-  /// Waits for the catalog once, then returns the matched entry without copying its metadata.
-  func entry(for bundle: App.Bundle) async -> Entry? {
-    await withCheckedContinuation { continuation in
-      let lookup: @Sendable () -> Void = { [self] in
-        continuation.resume(returning: state.withLock { $0.entryMatcher.entry(for: bundle) })
-      }
-      let queued = state.withLock { state in
-        guard state.pendingRequests != nil else { return false }
-        state.pendingRequests?.append(lookup)
-        return true
-      }
-      if !queued { lookup() }
+  fileprivate func canReuse(at date: Date) -> Bool {
+    state.withLock {
+      if case .ready(let catalog) = $0 { return date < catalog.expiresAt }
+      return true
     }
   }
 
-  /// Sets the given entries and performs pending requests.
-  private func finalize() {
-    queue.async { [weak self] in
-      guard let self else { return }
-      let completed = self.state.withLock { state in
-        let requests = state.pendingRequests
-        state.pendingRequests = nil
-        let handler = state.finalizeHandler
-        state.finalizeHandler = nil
-        return (requests, handler, state.loadedURLTypes)
-      }
-      guard let requests = completed.0 else {
-        assertionFailure("Finalize must only be called once")
-        return
-      }
-      // Callbacks can reenter the repository; never execute them under its mutex.
-      requests.forEach { $0() }
-      let isReusable = completed.2 == Set(RemoteURL.allCases)
-      updateRepositoryLogger.info(
-        "Finalized update repository. loadedURLTypes=\(completed.2.count, privacy: .public) reusable=\(isReusable, privacy: .public)"
-      )
-      completed.1?(self, isReusable)
+  /// Cancelling a reader must not cancel the shared load. Once ready, lookups
+  /// use an immutable index without suspending or running inside the mutex.
+  func entry(for bundle: App.Bundle) async -> Entry? {
+    guard !Task.isCancelled else { return nil }
+    switch state.withLock({ $0 }) {
+    case .ready(let catalog):
+      return catalog.matcher.entry(for: bundle)
+    case .loading(let task):
+      let loaded = try? await task.valueUnlessCancelled()
+      return loaded?.matcher.entry(for: bundle)
+    case nil:
+      return nil
     }
   }
 
@@ -121,46 +103,26 @@ final class UpdateRepository: Sendable {
 
   // MARK: - Cache Handling
 
-  /// Loads the repository data.
-  fileprivate func load() {
-    updateRepositoryLogger.info("Loading update repository sources")
-    RemoteURL.allCases.forEach { urlType in
-      self.fetchCompletedGroup.enter()
-
-      dataSource.load(urlType) { [weak self] data in
-        guard let self else { return }
-
-        self.queue.async {
-          defer {
-            self.fetchCompletedGroup.leave()
-          }
-          guard let data else {
-            updateRepositoryLogger.info(
-              "Repository source \(urlType.rawValue, privacy: .public) returned no data")
-            return
-          }
-
-          let loaded =
-            switch urlType {
-            case .repository: self.parse(data)
-            case .unsupportedApps: self.loadUnsupportedApps(from: data)
-            }
-          if loaded {
-            self.state.withLock { _ = $0.loadedURLTypes.insert(urlType) }
-            updateRepositoryLogger.info(
-              "Loaded repository source \(urlType.rawValue, privacy: .public)")
-          } else {
-            UpdateRepositoryCache(
-              cacheURL: urlType.cacheURL, userDefaultsKey: urlType.userDefaultsKey
-            ).invalidate()
-          }
-        }
-      }
+  @concurrent
+  fileprivate static func load() async -> Catalog {
+    let source = RepositoryDataSource()
+    async let exclusions = source.load(.unsupportedApps) { data in
+      try? PropertyListDecoder().decode([String].self, from: data)
     }
+    let repository = await source.load(.repository) { data in
+      autoreleasepool { parse(data) }
+    }
+    let unsupported = await exclusions
+    return Catalog(
+      entries: repository?.value ?? [], unsupportedBundleIdentifiers: Set(unsupported?.value ?? []),
+      expiresAt: min(repository?.expiresAt ?? .distantPast, unsupported?.expiresAt ?? .distantPast))
   }
 
-  /// Parses the given repository data and finishes loading.
-  private func parse(_ repositoryData: Data) -> Bool {
+  static func parse(
+    _ repositoryData: Data,
+    compactCache: UpdateRepositoryCompactIndexCache = .init(
+      cacheURL: RemoteURL.repository.compactIndexCacheURL)
+  ) -> [Entry]? {
     let signpostID = updateRepositorySignposter.makeSignpostID()
     let interval = updateRepositorySignposter.beginInterval(
       "Decode Repository Catalog", id: signpostID)
@@ -170,9 +132,6 @@ final class UpdateRepository: Sendable {
     }
 
     do {
-      let compactCache = UpdateRepositoryCompactIndexCache(
-        cacheURL: RemoteURL.repository.compactIndexCacheURL
-      )
       let sourceEntryCount: Int
       let appEntries: [Entry]
       let usedCompactIndex: Bool
@@ -181,52 +140,94 @@ final class UpdateRepository: Sendable {
         appEntries = compactIndex.entries
         usedCompactIndex = true
       } else {
-        let entries = try JSONDecoder().decode([Entry].self, from: repositoryData)
+        let entries = try decodeCatalog(repositoryData)
         sourceEntryCount = entries.count
         appEntries = entries.filter { !$0.names.isEmpty }
-        compactCache.store(
-          UpdateRepositoryCompactIndex(
-            sourceData: repositoryData,
-            sourceEntryCount: sourceEntryCount,
-            entries: appEntries
-          ))
         usedCompactIndex = false
       }
-      state.withLock { $0.entryMatcher.update(entries: appEntries) }
+      // A complete Homebrew export always includes applications. Keep the
+      // previous catalog if the endpoint returns [] or an incompatible schema.
+      guard !appEntries.isEmpty else { return nil }
+      if !usedCompactIndex {
+        compactCache.scheduleStore(
+          sourceData: repositoryData, sourceEntryCount: sourceEntryCount, entries: appEntries)
+      }
       let duration = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
       updateRepositoryLogger.info(
         "Loaded \(sourceEntryCount, privacy: .public) casks and indexed \(appEntries.count, privacy: .public) app entries in \(duration, privacy: .public) ms compact=\(usedCompactIndex, privacy: .public)"
       )
-      return true
+      return appEntries
     } catch {
-      state.withLock { $0.entryMatcher.update(entries: []) }
       updateRepositoryLogger.error(
         "Failed to decode repository catalog: \(error.localizedDescription, privacy: .public)")
-      return false
+      return nil
     }
   }
 
-  private func loadUnsupportedApps(from data: Data) -> Bool {
-    guard
-      let propertyList = try? PropertyListSerialization.propertyList(from: data, format: nil)
-        as? [String]
-    else {
-      state.withLock { $0.entryMatcher.update(unsupportedBundleIdentifiers: []) }
-      return false
+  /// Homebrew publishes one cask per line. Split only at record separators
+  /// and let Foundation validate every slice, including the original array
+  /// delimiters. A different layout or a nested separator falls back to one
+  /// ordinary decode, never to a partial set of entries.
+  static func decodeCatalog(_ data: Data) throws -> [Entry] {
+    guard data.count >= 1_024 * 1_024, let ranges = catalogBatches(data) else {
+      return try JSONDecoder().decode([Entry].self, from: data)
     }
 
-    state.withLock { $0.entryMatcher.update(unsupportedBundleIdentifiers: Set(propertyList)) }
-    return true
+    // Smaller slices bound the lifetime of the decoder's temporary storage,
+    // including when we use a single worker in Low Power Mode.
+    let system = ProcessInfo.processInfo
+    let thermalState = system.thermalState
+    let constrained =
+      system.isLowPowerModeEnabled || thermalState == .serious
+      || thermalState == .critical
+    let workers = constrained ? 1 : min(6, system.activeProcessorCount, ranges.count)
+    let batches = Mutex([[Entry]?](repeating: nil, count: ranges.count))
+    DispatchQueue.concurrentPerform(iterations: workers) { worker in
+      let decoder = JSONDecoder()
+      for index in stride(from: worker, to: ranges.count, by: workers) {
+        let entries = autoreleasepool { () -> [Entry]? in
+          var section = data.subdata(in: ranges[index])
+          if index > 0 { section[0] = UInt8(ascii: "[") }
+          if index + 1 < ranges.count { section[section.count - 1] = UInt8(ascii: "]") }
+          return try? decoder.decode([Entry].self, from: section)
+        }
+        guard let entries else { return }
+        batches.withLock { $0[index] = entries }
+      }
+    }
+    let decoded = batches.withLock { $0.compactMap { $0 } }
+    guard decoded.count == ranges.count else {
+      return try JSONDecoder().decode([Entry].self, from: data)
+    }
+    return decoded.flatMap { $0 }
+  }
+
+  private static func catalogBatches(_ data: Data) -> [Range<Int>]? {
+    let separator = Data("},\n  {".utf8)
+    let targetSize = 128 * 1_024
+    var start = data.startIndex
+    var ranges = [Range<Int>]()
+    // A single cask can be much larger than the target. Keep it intact.
+    while data.endIndex - start > targetSize,
+      let next = data.range(of: separator, in: (start + targetSize)..<data.endIndex)
+    {
+      // The comma is the final byte in one slice and the first in the next.
+      let comma = next.lowerBound + 1
+      ranges.append(start..<(comma + 1))
+      start = comma
+    }
+    guard !ranges.isEmpty else { return nil }
+    ranges.append(start..<data.endIndex)
+    return ranges
   }
 
   // MARK: - Repository URL
 
-  fileprivate enum RemoteURL: String, CaseIterable {
+  enum RemoteURL: String, Sendable {
 
     /// The URL update information is being fetched from.
     case repository = "RepositoryCache"
 
-    /// Duration after which the cache will be invalidated. (1 hour in seconds)
     case unsupportedApps = "UnsupportedApps"
 
     /// The actual remote URL the information can be fetched from.
@@ -240,6 +241,14 @@ final class UpdateRepository: Sendable {
         }
 
       return URL(string: urlString)
+    }
+
+    // The full Homebrew export is much larger than the exclusions list.
+    var maximumResponseSize: Int {
+      switch self {
+      case .repository: 128 * 1_024 * 1_024
+      case .unsupportedApps: 2 * 1_024 * 1_024
+      }
     }
 
     /// The URL where the cached data will be stored.
@@ -287,76 +296,33 @@ final class UpdateRepository: Sendable {
     var userDefaultsKey: String {
       rawValue + UpdateDateKey
     }
-
-    func isValidPayload(_ data: Data) -> Bool {
-      guard !data.isEmpty else { return false }
-      switch self {
-      case .repository:
-        return data.firstNonWhitespaceByte == 0x5B
-      case .unsupportedApps:
-        return (try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String])
-          != nil
-      }
-    }
-
   }
-
 }
 
-private final class UpdateRepositoryReuseCache: Sendable {
-  private struct State: Sendable {
-    var repository: UpdateRepository?
-    var isLoading = false
+final class UpdateRepositoryReuseCache: Sendable {
+  private let cached = Mutex<UpdateRepository?>(nil)
+  private let load: UpdateRepository.Loader
+
+  init(load: @escaping UpdateRepository.Loader = UpdateRepository.load) {
+    self.load = load
   }
 
-  private static let reuseDuration: TimeInterval = 60 * 60
-
-  private let state = Mutex(State())
-
-  func repository() -> UpdateRepository {
-    let (repository, startsLoading) = state.withLock { state in
-      if let repository = state.repository,
-        state.isLoading
-          || Date.timeIntervalSinceReferenceDate - repository.createdAt < Self.reuseDuration
-      {
-        return (repository, false)
-      }
-      let repository = UpdateRepository { [weak self] repository, isReusable in
-        self?.state.withLock { state in
-          guard state.repository === repository else { return }
-          state.isLoading = false
-          if !isReusable { state.repository = nil }
-        }
-      }
-      state.repository = repository
-      state.isLoading = true
-      return (repository, true)
+  func repository(at date: Date = Date()) -> UpdateRepository {
+    cached.withLock { current in
+      if let current, current.canReuse(at: date) { return current }
+      let repository = UpdateRepository(load: load)
+      current = repository
+      return repository
     }
-    // Loading can call back synchronously; start it after releasing the mutex.
-    if startsLoading {
-      repository.load()
-      repository.fetchCompletedGroup.leave()
-    }
-    return repository
   }
-
 }
 
-private struct EntryMatcher {
-
-  private var entriesByName: [String: [UpdateRepository.Entry]]
-  private var unsupportedBundleIdentifiers: Set<String>
+private struct EntryMatcher: Sendable {
+  private let entriesByName: [String: [UpdateRepository.Entry]]
+  private let unsupportedBundleIdentifiers: Set<String>
 
   init(entries: [UpdateRepository.Entry], unsupportedBundleIdentifiers: Set<String>) {
     self.entriesByName = Self.entriesByName(entries)
-    self.unsupportedBundleIdentifiers = unsupportedBundleIdentifiers
-  }
-
-  mutating func update(entries: [UpdateRepository.Entry]) {
-    self.entriesByName = Self.entriesByName(entries)
-  }
-
-  mutating func update(unsupportedBundleIdentifiers: Set<String>) {
     self.unsupportedBundleIdentifiers = unsupportedBundleIdentifiers
   }
 
@@ -366,150 +332,136 @@ private struct EntryMatcher {
       !unsupportedBundleIdentifiers.contains(bundle.bundleIdentifier)
     else { return nil }
 
-    // Finding the correct entry is not trivial as there is no bundle identifier stored in an entry. We have a list of app names (could be ambiguous) and a list of bundle identifier guesses.
-    // However, both app names and bundle identifiers may occur in more than one entry:
-    // - App Names: Might occur multiple times for similar apps (Telegram.app for Desktop vs. Telegram.app for Mac)
-    // - Bundle Identifiers: Might occur multiple times for apps in bundles (com.microsoft.word in Word.app and Office bundle)
-    //
-    // Strategy: Find all entries that point to the given app name. If only one entry comes up, return that. Otherwise, try to match bundle identifiers to narrow it down.
     let name = bundle.fileURL.lastPathComponent.lowercased()
-    let possibleEntries = (entriesByName[name] ?? []).filter {
-      !$0.requiresBundleIdentifierMatch || $0.bundleIdentifiers.contains(bundle.bundleIdentifier)
+    guard let entries = entriesByName[name] else { return nil }
+    return Self.preferredEntry(from: entries, for: bundle.bundleIdentifier)
+  }
+
+  /// Only a unique shortest stable token can break a tie. A single match
+  /// remains usable even if the app is on a prerelease channel.
+  private struct Candidates {
+    var count = 0
+    var first: UpdateRepository.Entry?
+    var shortest: UpdateRepository.Entry?
+    var shortestLength = Int.max
+
+    mutating func add(_ entry: UpdateRepository.Entry) {
+      count += 1
+      if count == 1 { first = entry }
+      guard entry.isStableRelease else { return }
+      let length = entry.token.count
+      if length < shortestLength {
+        shortestLength = length
+        shortest = entry
+      } else if length == shortestLength {
+        shortest = nil
+      }
     }
 
-    return Self.preferredEntry(from: possibleEntries, for: bundle.bundleIdentifier)
+    var preferred: UpdateRepository.Entry? { count == 1 ? first : shortest }
   }
 
   static func preferredEntry(
-    from possibleEntries: [UpdateRepository.Entry], for bundleIdentifier: String
+    from entries: [UpdateRepository.Entry], for bundleIdentifier: String
   ) -> UpdateRepository.Entry? {
-    guard !possibleEntries.isEmpty else { return nil }
-    if possibleEntries.count == 1 {
-      return possibleEntries.first
+    if entries.count == 1, let entry = entries.first {
+      guard
+        !entry.requiresBundleIdentifierMatch || entry.bundleIdentifiers.contains(bundleIdentifier)
+      else { return nil }
+      return entry
     }
 
-    var matchingIdentifierEntries = [UpdateRepository.Entry]()
-    matchingIdentifierEntries.reserveCapacity(possibleEntries.count)
-    for entry in possibleEntries where entry.bundleIdentifiers.contains(bundleIdentifier) {
-      matchingIdentifierEntries.append(entry)
+    var exact = Candidates()
+    var nameOnly = Candidates()
+    for entry in entries {
+      if entry.bundleIdentifiers.contains(bundleIdentifier) {
+        exact.add(entry)
+      } else if !entry.requiresBundleIdentifierMatch, exact.count == 0 {
+        nameOnly.add(entry)
+      }
     }
-    if matchingIdentifierEntries.count == 1 {
-      return matchingIdentifierEntries.first
-    }
-
-    let narrowedEntries =
-      matchingIdentifierEntries.isEmpty ? possibleEntries : matchingIdentifierEntries
-    var stableEntries = [UpdateRepository.Entry]()
-    stableEntries.reserveCapacity(narrowedEntries.count)
-    for entry in narrowedEntries where entry.isStableRelease {
-      stableEntries.append(entry)
-    }
-    if stableEntries.count == 1 {
-      return stableEntries.first
-    }
-
-    return uniqueShortestTokenEntry(in: stableEntries)
+    return exact.count > 0 ? exact.preferred : nameOnly.preferred
   }
 
   private static func entriesByName(_ entries: [UpdateRepository.Entry]) -> [String:
     [UpdateRepository.Entry]]
   {
-    entries.reduce(into: [String: [UpdateRepository.Entry]]()) { entriesByName, entry in
+    entries.reduce(into: [String: [UpdateRepository.Entry]](minimumCapacity: entries.count)) {
+      entriesByName, entry in
       for name in entry.names {
         entriesByName[name.lowercased(), default: []].append(entry)
       }
     }
   }
 
-  private static func uniqueShortestTokenEntry(in entries: [UpdateRepository.Entry])
-    -> UpdateRepository.Entry?
-  {
-    var shortestEntry: UpdateRepository.Entry?
-    var shortestTokenLength: Int?
-    var shortestTokenLengthHasTie = false
-
-    for entry in entries {
-      let tokenLength = entry.token.count
-      guard let currentShortestTokenLength = shortestTokenLength else {
-        shortestEntry = entry
-        shortestTokenLength = tokenLength
-        continue
-      }
-
-      if tokenLength == currentShortestTokenLength {
-        shortestTokenLengthHasTie = true
-      } else if tokenLength < currentShortestTokenLength {
-        shortestEntry = entry
-        shortestTokenLength = tokenLength
-        shortestTokenLengthHasTie = false
-      }
-    }
-
-    return shortestTokenLengthHasTie ? nil : shortestEntry
-  }
-
 }
 
-private final class RemoteDataSource: Sendable {
-  private let session: URLSession
-
-  init(session: URLSession = .shared) {
-    self.session = session
+struct RepositoryDataSource: Sendable {
+  struct Response<Value: Sendable>: Sendable {
+    let value: Value
+    let expiresAt: Date
   }
 
-  func load(_ urlType: UpdateRepository.RemoteURL, completion: @escaping @Sendable (Data?) -> Void)
-  {
-    let cache = UpdateRepositoryCache(
-      cacheURL: urlType.cacheURL, userDefaultsKey: urlType.userDefaultsKey)
-    if let data = cache.cachedData(), urlType.isValidPayload(data) {
-      completion(data)
-      return
+  private let fetch: @Sendable (URLRequest, Int) async throws -> (Data, URLResponse)
+
+  init(
+    fetch: @escaping @Sendable (URLRequest, Int) async throws -> (Data, URLResponse) = {
+      try await URLSession.shared.data(for: $0, maximumResponseSize: $1)
+    }
+  ) {
+    self.fetch = fetch
+  }
+
+  /// Decode before promoting a response. Even a truncated JSON array starts
+  /// with "[", and a corrupt local file cannot satisfy a 304 response.
+  func load<Value: Sendable>(
+    _ urlType: UpdateRepository.RemoteURL, cache: UpdateRepositoryCache? = nil,
+    decode: @Sendable (Data) -> Value?
+  ) async -> Response<Value>? {
+    let cache =
+      cache
+      ?? UpdateRepositoryCache(
+        cacheURL: urlType.cacheURL, userDefaultsKey: urlType.userDefaultsKey)
+    var cached = cache.cachedData(allowExpired: true, maximumSize: urlType.maximumResponseSize)
+    let expiration = cache.expirationDate
+    if let data = cached, expiration > Date() {
+      if let value = decode(data) {
+        return Response(value: value, expiresAt: expiration)
+      }
+      cache.invalidate()
+      cached = nil
     }
 
-    guard let url = urlType.url else {
-      completion(nil)
-      return
-    }
+    guard let url = urlType.url else { return nil }
+    while !Task.isCancelled {
+      let request = cache.refreshRequest(for: url, staleData: cached)
+      let fetched = try? await fetch(request, urlType.maximumResponseSize)
+      let response = fetched?.1 as? HTTPURLResponse
+      if let response, response.statusCode == 200, response.url?.isHTTPSWithoutCredentials == true,
+        let data = fetched?.0, let value = decode(data)
+      {
+        let expiration = cache.store(data, response: response)
+        return Response(value: value, expiresAt: expiration)
+      }
 
-    let staleData = cache.cachedData(allowExpired: true).flatMap { data in
-      urlType.isValidPayload(data) ? data : nil
-    }
-    let request = cache.refreshRequest(for: url, staleData: staleData)
-
-    let task = session.dataTask(with: request) { data, response, _ in
-      if let response = response as? HTTPURLResponse {
-        if response.statusCode == 304, let staleData {
-          cache.markFresh()
-          completion(staleData)
-          return
-        }
-
-        if (200..<300).contains(response.statusCode),
-          let data,
-          urlType.isValidPayload(data)
+      guard let data = cached else { break }
+      if let value = decode(data) {
+        if let response, response.statusCode == 304, response.url?.isHTTPSWithoutCredentials == true
         {
-          cache.store(data, response: response)
-          completion(data)
-          return
+          cache.markFresh(response: response)
+          return Response(value: value, expiresAt: cache.expirationDate)
         }
+        // Use stale results for this scan and retry on the next request.
+        return Response(value: value, expiresAt: .distantPast)
       }
 
-      completion(staleData ?? urlType.fallbackData)
+      cache.invalidate()
+      guard response?.statusCode == 304 else { break }
+      // Retry once, without validators, if the server accepted a broken copy.
+      cached = nil
     }
-    task.resume()
-  }
-
-}
-
-extension Data {
-  fileprivate var firstNonWhitespaceByte: UInt8? {
-    first { byte in
-      switch byte {
-      case 0x09, 0x0A, 0x0D, 0x20:
-        false
-      default:
-        true
-      }
+    return urlType.fallbackData.flatMap(decode).map {
+      Response(value: $0, expiresAt: .distantPast)
     }
   }
 }

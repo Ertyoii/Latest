@@ -10,6 +10,25 @@ import XCTest
 
 @MainActor
 final class ReleaseNotesRenderingTest: XCTestCase {
+  func testEmptyDetailsDeferWebKitUntilThereIsContentToRender() async throws {
+    let host = NSHostingView(
+      rootView: ReleaseNotesDetailSurface(app: nil, contentState: .message(.noSelection)))
+    let window = offscreenTestWindow(host, width: 480, height: 280)
+    defer { window.close() }
+    XCTAssertNil(host.descendant(of: WKWebView.self))
+    host.rootView = ReleaseNotesDetailSurface(app: nil, contentState: .loading)
+    host.layoutSubtreeIfNeeded()
+    XCTAssertNil(host.descendant(of: WKWebView.self))
+    let content = ReleaseNotesContent(string: "First available notes")
+    host.rootView = ReleaseNotesDetailSurface(app: nil, contentState: .text(content))
+    host.layoutSubtreeIfNeeded()
+    let web = try XCTUnwrap(host.descendant(of: WKWebView.self))
+    try await waitForWebContent(web, containing: content.string)
+    host.rootView = ReleaseNotesDetailSurface(app: nil, contentState: .message(.noSelection))
+    host.layoutSubtreeIfNeeded()
+    XCTAssertTrue(host.descendant(of: WKWebView.self) === web)
+  }
+
   func testChromeReleaseNotesRenderSecurityEntriesOnSeparateLines() async throws {
     let html = """
       <div class='post'><h2>Stable Channel Update for Desktop</h2>

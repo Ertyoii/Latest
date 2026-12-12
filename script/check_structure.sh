@@ -48,13 +48,13 @@ while IFS= read -r -d '' file; do
   fi
 done < <(git ls-files -z)
 
-while IFS= read -r source; do
-  line_count="$(wc -l < "$source" | tr -d ' ')"
-  if (( line_count > 1500 )); then
-    echo "Swift file exceeds the 1,500-line architecture ceiling: $source ($line_count lines)" >&2
+# Check the ceiling in one pass. Preserve spaces and newlines in source names.
+rg --files -0 Latest Tests -g '*.swift' | xargs -0 awk '
+  FNR == 1501 {
+    print "Swift file exceeds the 1,500-line architecture ceiling: " FILENAME > "/dev/stderr"
     exit 1
-  fi
-done < <(rg --files Latest Tests -g '*.swift')
+  }
+'
 
 if rg -n 'NSWorkspace\.shared\.(open|activateFileViewer)|NSApplication\.shared' Latest/Domain; then
   echo "Domain source contains a direct macOS side effect" >&2
@@ -74,9 +74,11 @@ fi
 # Compile Domain by itself. This catches any service or feature dependency,
 # including extension-mediated dependencies that an import regex cannot detect.
 domain_sources=()
-while IFS= read -r source; do domain_sources+=("$source"); done < <(rg --files Latest/Domain -g '*.swift')
+while IFS= read -r -d '' source; do
+  domain_sources+=("$source")
+done < <(rg --files -0 Latest/Domain -g '*.swift')
 mkdir -p build/DomainModuleCache
-xcrun swiftc -typecheck -parse-as-library -module-name LatestDomain \
+xcrun swiftc -typecheck -whole-module-optimization -parse-as-library -module-name LatestDomain \
   -swift-version 6 -strict-concurrency=complete -target "$(uname -m)-apple-macos27.0" \
   -module-cache-path "$ROOT_DIR/build/DomainModuleCache" "${domain_sources[@]}"
 

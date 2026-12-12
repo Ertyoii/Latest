@@ -8,48 +8,39 @@
 //  Fork contributions © 2026 ertyoii. First committed in this fork 2026-06-04.
 //  Licensed under GPL-3.0; see LICENSE.md.
 
-import Combine
 import Foundation
 import Observation
 
-/// Selection changes should invalidate only views that read the selection.
 @MainActor
 @Observable
-private final class UpdatesSelection {
-  // App equality compares identifiers and versions. A refreshed object with that same
-  // identifier must still invalidate its notes and metadata.
-  private struct Value {
+final class UpdatesListViewModel {
+  /// Keep the query and visible rows independently observable. A keystroke
+  /// that leaves all rows in place only changes the search field.
+  private(set) var snapshot: AppListSnapshot
+  private(set) var visibleRows: AppListSnapshot.Rows
+  private(set) var searchQuery = ""
+  private var counts: AvailableUpdateCounts
+  @ObservationIgnored private var badgeCount: Int?
+  var hasUpdatesAvailable: Bool { counts.builtIn > 0 }
+
+  // App equality omits remote metadata. Compare identity when changing selection.
+  private struct Selection {
     let app: App?
-    var isKeyboardSelection = false
+    var keyboard: Bool
   }
-  private var value = Value(app: nil)
-  var app: App? {
-    get { value.app }
-    set { set(newValue, isKeyboardSelection: false) }
-  }
-  var isKeyboardSelection: Bool { value.isKeyboardSelection }
-
-  func set(_ app: App?, isKeyboardSelection: Bool) {
-    guard value.app !== app || value.isKeyboardSelection != isKeyboardSelection else { return }
-    value = Value(app: app, isKeyboardSelection: isKeyboardSelection)
-  }
-}
-
-@MainActor
-final class UpdatesListViewModel: ObservableObject {
-  private static let badgeNumberFormatter = NumberFormatter()
-
-  @Published private(set) var snapshot: AppListSnapshot
-  private(set) var snapshotRevision = 0
-  private let selection = UpdatesSelection()
+  private var selection = Selection(app: nil, keyboard: false)
   var selectedApp: App? {
     get { selection.app }
-    set { selection.app = newValue }
+    set { setSelection(newValue, keyboard: false) }
   }
-  var isKeyboardSelection: Bool { selection.isKeyboardSelection }
-  @Published private(set) var searchQuery = ""
+  var isKeyboardSelection: Bool { selection.keyboard }
 
-  private struct ListPreferences: Equatable {
+  private func setSelection(_ app: App?, keyboard: Bool) {
+    guard app !== selection.app || keyboard != selection.keyboard else { return }
+    selection = Selection(app: app, keyboard: keyboard)
+  }
+
+  struct ListPreferences: Equatable {
     let sortOrder: AppListSettings.SortOptions
     let showInstalled: Bool
     let showIgnored: Bool
@@ -66,8 +57,8 @@ final class UpdatesListViewModel: ObservableObject {
     }
   }
 
-  private var observedPreferences: ListPreferences
-  private var observationTasks = [Task<Void, Never>]()
+  private(set) var preferences: ListPreferences
+  @ObservationIgnored private var observationTasks = [Task<Void, Never>]()
   private let settings: any AppListSettingsProviding
   private let appProvider: any AppProviding
   private let workspace: any ApplicationWorkspace
@@ -81,17 +72,21 @@ final class UpdatesListViewModel: ObservableObject {
     updating: any AppUpdating = AppUpdateService.shared
   ) {
     self.settings = settings
-    self.observedPreferences = ListPreferences(settings)
+    self.preferences = ListPreferences(settings)
     self.appProvider = appProvider
     self.workspace = workspace
     self.updating = updating
-    self.snapshot =
+    let initial =
       snapshot
       ?? AppListSnapshot(
         withApps: [],
         filterQuery: nil,
         settings: settings
       )
+    self.snapshot = initial
+    self.visibleRows = initial.rows
+    self.searchQuery = initial.filterQuery ?? ""
+    self.counts = appProvider.updateCounts
     updateDockBadge()
   }
 
@@ -105,8 +100,8 @@ final class UpdatesListViewModel: ObservableObject {
         for await _ in settings.updates() {
           guard !Task.isCancelled, let self else { break }
           let preferences = ListPreferences(settings)
-          guard preferences != self.observedPreferences else { continue }
-          self.observedPreferences = preferences
+          guard preferences != self.preferences else { continue }
+          self.preferences = preferences
           self.refreshSnapshot()
         }
       },
@@ -121,6 +116,7 @@ final class UpdatesListViewModel: ObservableObject {
               checkingGeneration: update.checkingGeneration
             ))
           self.maintainSelectionAfterSnapshotChange()
+          self.counts = AvailableUpdateCounts(update.apps)
           self.updateDockBadge()
         }
       },
@@ -144,11 +140,18 @@ final class UpdatesListViewModel: ObservableObject {
   }
 
   func select(_ app: App?, isKeyboardSelection: Bool = false) {
-    guard app?.identifier != selectedApp?.identifier else { return }
+    guard app?.identifier != selectedApp?.identifier else {
+      // A click confirms a row reached by keyboard, even when the clicked
+      // view still carries an older object for that installation.
+      if self.isKeyboardSelection && !isKeyboardSelection {
+        setSelection(selectedApp, keyboard: false)
+      }
+      return
+    }
     if let app, app !== selectedApp {
       MigrationTelemetry.shared.selectionStarted(appName: app.name)
     }
-    selection.set(app, isKeyboardSelection: isKeyboardSelection)
+    setSelection(app, keyboard: isKeyboardSelection)
   }
 
   func update(_ app: App) {
@@ -167,12 +170,8 @@ final class UpdatesListViewModel: ObservableObject {
     appProvider.setIgnoredState(ignored, for: app)
   }
 
-  var hasUpdatesAvailable: Bool {
-    !appProvider.updatableApps.isEmpty
-  }
-
   var showsSupportStatus: Bool {
-    settings.includeAppsWithLimitedSupport || settings.includeUnsupportedApps
+    preferences.includeLimited || preferences.includeUnsupported
   }
 
   private var normalizedSearchQuery: String? {
@@ -186,8 +185,8 @@ final class UpdatesListViewModel: ObservableObject {
   }
 
   private func replaceSnapshot(with snapshot: AppListSnapshot) {
-    snapshotRevision &+= 1
     self.snapshot = snapshot
+    if visibleRows !== snapshot.rows { visibleRows = snapshot.rows }
     MigrationTelemetry.shared.snapshotCommitted(
       rowCount: snapshot.entries.count,
       appCount: snapshot.apps.count
@@ -199,7 +198,9 @@ final class UpdatesListViewModel: ObservableObject {
       snapshot.firstIndex(of: selectedApp) != nil
     {
       let refreshedApp = snapshot.app(withIdentifier: selectedApp.identifier)
-      if refreshedApp !== selectedApp { self.selectedApp = refreshedApp }
+      if refreshedApp !== selectedApp {
+        setSelection(refreshedApp, keyboard: isKeyboardSelection)
+      }
       return
     }
 
@@ -207,14 +208,9 @@ final class UpdatesListViewModel: ObservableObject {
   }
 
   private func updateDockBadge() {
-    let showExternalUpdates = settings.includeAppsWithLimitedSupport
-    let count = appProvider.countOfAvailableUpdates { app in
-      showExternalUpdates || app.usesBuiltInUpdater
-    }
-
-    workspace.setDockBadge(
-      count == 0
-        ? nil
-        : Self.badgeNumberFormatter.string(from: count as NSNumber))
+    let count = preferences.includeLimited ? counts.total : counts.builtIn
+    guard count != badgeCount else { return }
+    badgeCount = count
+    workspace.setDockBadge(count == 0 ? nil : count.formatted(.number.grouping(.never)))
   }
 }

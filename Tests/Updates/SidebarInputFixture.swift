@@ -191,8 +191,13 @@ struct SidebarInputFixture {
 struct SidebarAccessibilityElement {
   let object: NSObject
 
+  // SwiftUI omits virtual rows from the offscreen accessibility tree until
+  // the test host opts in. This application attribute has no protocol setter.
+  private static let enableVirtualRows: Void = NSApp.accessibilitySetValue(
+    true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+
   static func elements(in window: NSWindow) -> [SidebarAccessibilityElement] {
-    NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+    _ = enableVirtualRows
     var seen = Set<ObjectIdentifier>()
     var elements: [SidebarAccessibilityElement] = []
     func visit(_ value: Any) {

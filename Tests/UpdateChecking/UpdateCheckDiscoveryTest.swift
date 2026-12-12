@@ -8,7 +8,7 @@
 //  Fork contributions © 2026 ertyoii. First committed in this fork 2026-05-28.
 //  Licensed under GPL-3.0; see LICENSE.md.
 
-import Combine
+import Observation
 import Synchronization
 import XCTest
 
@@ -153,18 +153,17 @@ final class UpdateCheckDiscoveryTest: XCTestCase {
     let finished = expectation(description: "Scan finished")
     let progress = DiscoveryCheckProgress(finished: finished)
     coordinator.progressDelegate = progress
-    var didDiscover = false
-    var didPublishResult = false
-    let observation = model.$snapshot.sink { snapshot in
-      if snapshot.apps.count == 2, !didDiscover {
-        didDiscover = true
-        discovered.fulfill()
-      }
-      if snapshot.apps.first(where: { $0.name == "A" })?.remoteVersion != nil,
-        !didPublishResult
-      {
-        didPublishResult = true
-        incremental.fulfill()
+    let observation = Task {
+      var didDiscover = false
+      for await snapshot in Observations({ model.snapshot }) {
+        if snapshot.apps.count == 2, !didDiscover {
+          didDiscover = true
+          discovered.fulfill()
+        }
+        if snapshot.apps.first(where: { $0.name == "A" })?.remoteVersion != nil {
+          incremental.fulfill()
+          return
+        }
       }
     }
     defer {
@@ -432,9 +431,11 @@ private final class DiscoveryCheckProgress: UpdateCheckProgressReporting {
   ) {
     batchSizes.append(count)
   }
-  func updateChecker(_ updateChecker: UpdateCheckCoordinator, didCheckApp app: App) {
-    checked.append(app)
-    checkedHandler?(app)
+  func updateChecker(
+    _ updateChecker: UpdateCheckCoordinator, didCheckApps apps: [App], generation: Int
+  ) {
+    checked.append(contentsOf: apps)
+    for app in apps { checkedHandler?(app) }
   }
   func updateCheckerDidFinishCheckingForUpdates(
     _ updateChecker: UpdateCheckCoordinator, generation: Int
