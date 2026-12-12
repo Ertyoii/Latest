@@ -88,7 +88,8 @@ final class ReleaseNotesProviderTest: XCTestCase {
       quality: .genuine, provenance: .changelog)
     await cache.store(
       ReleaseNotesPersistentCache.payload(from: notes),
-      forKey: ReleaseNotesCacheKey(app: app).stableIdentifier)
+      forKey: ReleaseNotesCacheKey(app: app).persistentIdentifier(
+        catalog: await ReleaseNotesSourceCatalog.releaseNotes(for: app)))
     let result = try await releaseNotes(
       for: app, provider: ReleaseNotesProvider(persistentCache: cache))
     XCTAssertEqual(result.string, notes.content.string)
@@ -120,13 +121,68 @@ final class ReleaseNotesProviderTest: XCTestCase {
           from: ResolvedReleaseNotes(
             content: ReleaseNotesContent(string: text), quality: quality,
             provenance: .bundledFallback)),
-        forKey: ReleaseNotesCacheKey(app: app).stableIdentifier)
+        forKey: ReleaseNotesCacheKey(app: app).persistentIdentifier(
+          catalog: await ReleaseNotesSourceCatalog.releaseNotes(for: app)))
       let provider = ReleaseNotesProvider(persistentCache: cache)
       let result = try await releaseNotes(for: app, provider: provider)
       XCTAssertTrue(result.string.contains("Fixed missing files"))
       let repeated = try await releaseNotes(for: app, provider: provider)
       XCTAssertEqual(repeated.string, result.string)
     }
+  }
+
+  @MainActor
+  func testElectronCacheFollowsTheResolvedRepositoryAfterRediscovery() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("Example.app")
+    let resources = url.appendingPathComponent("Contents/Resources")
+    try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+    let cache = ReleaseNotesPersistentCache(directoryURL: root.appendingPathComponent("cache"))
+    let provider = ReleaseNotesProvider(persistentCache: cache)
+
+    func prepare(_ repo: String) async throws -> App {
+      try Data("provider: github\nowner: org\nrepo: \(repo)\n".utf8)
+        .write(to: resources.appendingPathComponent("app-update.yml"))
+      let bundle = App.Bundle(
+        version: Version(versionNumber: "1.0", buildNumber: nil), name: "Example",
+        bundleIdentifier: "example.electron", fileURL: url, source: .none)
+      let app = App(bundle: bundle, update: nil, isIgnored: false)
+      let catalog = await ReleaseNotesSourceCatalog.releaseNotes(for: app)
+      let key = ReleaseNotesCacheKey(app: app).persistentIdentifier(catalog: catalog)
+      let notes = ResolvedReleaseNotes(
+        content: ReleaseNotesContent(string: repo), quality: .genuine, provenance: .githubRelease)
+      await cache.store(ReleaseNotesPersistentCache.payload(from: notes), forKey: key)
+      return app
+    }
+
+    let first = try await prepare("alpha")
+    let original = try await releaseNotes(for: first, provider: provider)
+    XCTAssertEqual(original.string, "alpha")
+    let second = try await prepare("beta")
+    let updated = try await releaseNotes(for: second, provider: provider)
+    XCTAssertEqual(updated.string, "beta")
+    let originalKey = ReleaseNotesCacheKey(app: first).persistentIdentifier(
+      catalog: .githubRelease(
+        apiURL: URL(string: "https://api.github.com/repos/org/alpha/releases/latest")!,
+        fallbackHTML: nil))
+    let saved = await cache.payload(forKey: originalKey)
+    XCTAssertEqual(saved?.semanticContent?.string, "alpha")
+  }
+
+  func testGitHubLatestRequiresAMatchingTag() throws {
+    let release = try JSONDecoder().decode(
+      GitHubRelease.self,
+      from: Data(#"{"tag_name":"v2.0.0","body":"Fixed document export."}"#.utf8))
+    XCTAssertTrue(release.matches(version: "2.0"))
+    XCTAssertTrue(release.matches(version: "V2.0.0"))
+    XCTAssertFalse(release.matches(version: "1.0"))
+    XCTAssertFalse(release.matches(version: "2.0.1"))
+    XCTAssertFalse(release.matches(version: "2.0.0-beta"))
+    XCTAssertFalse(release.matches(version: nil))
+    let missingTag = try JSONDecoder().decode(
+      GitHubRelease.self, from: Data(#"{"body":"Fixed document export."}"#.utf8))
+    XCTAssertFalse(missingTag.matches(version: "2.0"))
   }
 
   @MainActor
@@ -326,7 +382,8 @@ final class ReleaseNotesProviderTest: XCTestCase {
     defer { try? FileManager.default.removeItem(at: directory) }
     let cache = ReleaseNotesPersistentCache(directoryURL: directory)
     let app = makeReleaseNotesApp(html: "<p>Unused source.</p>")
-    let key = ReleaseNotesCacheKey(app: app).stableIdentifier
+    let key = ReleaseNotesCacheKey(app: app).persistentIdentifier(
+      catalog: await ReleaseNotesSourceCatalog.releaseNotes(for: app))
     let resolved = ResolvedReleaseNotes(
       content: ReleaseNotesContent(string: "Cached notes"),
       quality: .genuine, provenance: .changelog)

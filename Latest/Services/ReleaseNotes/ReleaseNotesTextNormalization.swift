@@ -101,6 +101,10 @@ extension ReleaseNotesMarkup {
   }
 
   static func looksLikeBinaryOrMojibakeText(_ text: String) -> Bool {
+    // Printable ASCII and ordinary whitespace cannot trigger either rejection rule.
+    if text.utf8.allSatisfy({ (32...126).contains($0) || (9...13).contains($0) }) {
+      return false
+    }
     var scalarCount = 0
     var containsControlCharacter = false
     var cjkCount = 0
@@ -133,11 +137,10 @@ extension ReleaseNotesMarkup {
       return false
     }
 
-    let asciiWordCount = text.matches(of: /[A-Za-z][A-Za-z0-9+-]{2,}/).count
     let latin1Ratio = Double(latin1SupplementCount) / Double(scalarCount)
     // Non-ASCII text is normal for localized notes, including unspaced scripts.
     // Retain the specific Latin-1 corruption signal rather than rejecting it.
-    return latin1Ratio > 0.22 && asciiWordCount < 8
+    return latin1Ratio > 0.22 && text.matches(of: /[A-Za-z][A-Za-z0-9+-]{2,}/).count < 8
   }
 
   private static func isCJKCharacter(_ scalar: Unicode.Scalar) -> Bool {

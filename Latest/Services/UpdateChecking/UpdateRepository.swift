@@ -474,15 +474,7 @@ private final class RemoteDataSource: Sendable {
     let staleData = cache.cachedData(allowExpired: true).flatMap { data in
       urlType.isValidPayload(data) ? data : nil
     }
-    var request = URLRequest(
-      url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 20)
-    let validators = cache.validators
-    if let eTag = validators.eTag {
-      request.setValue(eTag, forHTTPHeaderField: "If-None-Match")
-    }
-    if let lastModified = validators.lastModified {
-      request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
-    }
+    let request = cache.refreshRequest(for: url, staleData: staleData)
 
     let task = session.dataTask(with: request) { data, response, _ in
       if let response = response as? HTTPURLResponse {

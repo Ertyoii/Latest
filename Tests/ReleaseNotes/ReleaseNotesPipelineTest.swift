@@ -13,6 +13,24 @@ import XCTest
 @testable import Latest
 
 final class ReleaseNotesPipelineTest: XCTestCase {
+  func testStreamingLoaderPreservesBytesAndEnforcesLimitAcrossChunks() async throws {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [ReleaseNotesBytesProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+    let loader = URLSessionReleaseNotesHTTPDataLoader(session: session)
+    let body = ReleaseNotesBytesProtocol.body
+    for path in ["unknown", "understated"] {
+      let request = URLRequest(url: URL(string: "https://example.invalid/\(path)")!)
+      let response = try await loader.load(request, maximumResponseSize: body.count)
+      XCTAssertEqual(response.data, body)
+      await XCTAssertThrowsErrorAsync(
+        try await loader.load(request, maximumResponseSize: body.count - 1)
+      ) { error in
+        XCTAssertEqual(error as? ReleaseNotesFetchError, .oversized)
+      }
+    }
+  }
 
   func testCancelledCacheReaderReturnsBeforeSharedFetchCompletes() async throws {
     for useGitHubCache in [false, true] {
@@ -507,6 +525,24 @@ final class ReleaseNotesPipelineTest: XCTestCase {
     )
   }
 
+}
+
+private final class ReleaseNotesBytesProtocol: URLProtocol, @unchecked Sendable {
+  static let body = Data((0..<(32 * 1_024 + 7)).map { UInt8(truncatingIfNeeded: $0) })
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    let url = request.url!
+    let headers = url.lastPathComponent == "understated" ? ["Content-Length": "1"] : [:]
+    let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Self.body)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
 }
 
 private struct SignedCatalogFixture {

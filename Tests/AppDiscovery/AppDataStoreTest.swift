@@ -33,6 +33,31 @@ final class AppDataStoreTest: XCTestCase {
   }
 
   @MainActor
+  func testScanCompletionConsumesPendingPublicationWithoutDroppingLaterChanges() async throws {
+    let store = AppDataStore()
+    let url = URL(fileURLWithPath: "/tmp/Completion.app")
+    let bundle = makeBundle(versionNumber: "1", at: url)
+    var iterator = store.updates().makeAsyncIterator()
+    _ = await iterator.next()
+    store.beginUpdateCheck(generation: 1)
+    store.set(appBundles: [bundle])
+    let discovery = await iterator.next()
+    XCTAssertEqual(discovery?.checkingGeneration, 1)
+
+    _ = store.accept(.failure(URLError(.notConnectedToInternet)), for: bundle)
+    store.finishUpdateCheck(generation: 1)
+    let finished = await iterator.next()
+    XCTAssertNil(finished?.checkingGeneration)
+    XCTAssertNotNil(finished?.apps.first?.error)
+
+    // Give a redundant throttle tick time to enter the single-element stream buffer.
+    try await Task.sleep(for: .milliseconds(300))
+    let replacement = store.set(appBundle: makeBundle(versionNumber: "2", at: url))
+    let next = await iterator.next()
+    XCTAssertTrue(next?.apps.first === replacement)
+  }
+
+  @MainActor
   func testPendingSubscribersSeeCurrentResultsIgnoreStateAndReplacementGeneration() async throws {
     let suite = "PendingDiscovery.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

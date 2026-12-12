@@ -140,6 +140,26 @@ extension ReleaseNotesProvider {
 struct GitHubRelease: Decodable {
   let name: String?
   let body: String
+  let tagName: String?
+
+  enum CodingKeys: String, CodingKey {
+    case name, body
+    case tagName = "tag_name"
+  }
+
+  /// A moving latest URL can describe a newer release than the selected app.
+  func matches(version: String?) -> Bool {
+    func normalized(_ value: String?) -> [Substring]? {
+      guard let value else { return nil }
+      let number = value.first == "v" || value.first == "V" ? value.dropFirst() : value[...]
+      guard number.first?.isNumber == true else { return nil }
+      var parts = number.split(separator: ".", omittingEmptySubsequences: false)
+      while parts.count > 2, parts.last == "0" { parts.removeLast() }
+      return parts
+    }
+    guard let tag = normalized(tagName) else { return false }
+    return tag == normalized(version)
+  }
 }
 
 struct ChangelogContent: Sendable {
@@ -148,15 +168,18 @@ struct ChangelogContent: Sendable {
 }
 
 final class ResolvedReleaseNotesBox: NSObject {
+  weak var app: App?
   let value: ResolvedReleaseNotes
 
-  init(_ value: ResolvedReleaseNotes) {
+  init(_ value: ResolvedReleaseNotes, for app: App) {
+    self.app = app
     self.value = value
   }
 }
 
 final class ReleaseNotesCacheKey: NSObject {
-  let stableIdentifier: String
+  private let baseIdentifier: String
+  let selectionIdentifier: String
 
   init(app: App) {
     let installedVersionKey: String
@@ -169,21 +192,26 @@ final class ReleaseNotesCacheKey: NSObject {
     } else {
       installedVersionKey = app.version.debugDescription
     }
-    stableIdentifier = [
-      // Reload Chrome notes prepared before preserving wrapped Blogger line breaks.
-      app.bundleIdentifier == "com.google.Chrome" ? "chrome-blocks-v2" : "vendor-fallback-v3",
+    baseIdentifier = [
+      "vendor-fallback-v4",
+      app.bundleIdentifier,
       app.identifier.absoluteString,
       installedVersionKey,
       app.remoteVersion?.debugDescription ?? "",
       app.releaseNotes?.cacheIdentifier ?? "",
-      String(ReleaseNotesSourceCatalog.revision),
     ].joined(separator: "\u{1f}")
+    selectionIdentifier = baseIdentifier + "\u{1f}" + String(ReleaseNotesSourceCatalog.revision)
   }
 
-  override var hash: Int { stableIdentifier.hashValue }
+  // A process-local revision can repeat across launches with different catalog or Electron URLs.
+  func persistentIdentifier(catalog: App.Update.ReleaseNotes?) -> String {
+    baseIdentifier + "\u{1f}" + (catalog?.cacheIdentifier ?? "")
+  }
+
+  override var hash: Int { selectionIdentifier.hashValue }
 
   override func isEqual(_ object: Any?) -> Bool {
-    (object as? ReleaseNotesCacheKey)?.stableIdentifier == stableIdentifier
+    (object as? ReleaseNotesCacheKey)?.selectionIdentifier == selectionIdentifier
   }
 }
 
