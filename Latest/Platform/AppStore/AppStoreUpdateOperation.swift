@@ -25,9 +25,11 @@ enum AppStoreUpdater {
   }
 
   /// Enqueues an App Store update operation.
-  static func enqueueUpdate(for app: App.Bundle, appStoreIdentifier: UInt64, pageURL: URL) {
+  static func enqueueUpdate(
+    for app: App.Bundle, appStoreIdentifier: UInt64, pageURL: URL, targetVersion: String
+  ) {
     let operation = AppStoreUpdateOperation(
-      app: app, itemIdentifier: appStoreIdentifier, pageURL: pageURL
+      app: app, itemIdentifier: appStoreIdentifier, pageURL: pageURL, targetVersion: targetVersion
     )
     UpdateQueue.shared.addOperation(operation)
   }
@@ -40,15 +42,17 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
   private let itemIdentifier: UInt64
   private let app: App.Bundle
   private let pageURL: URL
+  private let targetVersion: String
   private let downloadFolder: URL
   private let install: @Sendable (FileHandle, URL, Data) async throws -> Void
   @MainActor private var observerIdentifier: String?
   private let artifacts = AppStoreDownloadArtifacts()
   @MainActor private var isInstalling = false
   @MainActor private var purchaseStarted = false
+  @MainActor private var offerTask: Task<AppStoreUpdateOffer?, Never>?
 
   init(
-    app: App.Bundle, itemIdentifier: UInt64, pageURL: URL,
+    app: App.Bundle, itemIdentifier: UInt64, pageURL: URL, targetVersion: String,
     downloadDirectory: URL = URL(fileURLWithPath: CKDownloadDirectory(nil), isDirectory: true),
     install: (@Sendable (FileHandle, URL, Data) async throws -> Void)? = nil
   ) {
@@ -63,6 +67,7 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
     self.app = app
     self.itemIdentifier = itemIdentifier
     self.pageURL = pageURL
+    self.targetVersion = targetVersion
     super.init(appIdentifier: app.identifier)
   }
 
@@ -82,11 +87,10 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
         self.preparationFailed(error)
         return
       }
-      guard !self.isCancelled, !self.isFinished else { return }
+      guard let purchase = await self.preparePurchase() else { return }
       // Register before starting the purchase: small downloads can finish before
       // its completion callback, and their package/receipt must be preserved.
       self.observerIdentifier = CKDownloadQueue.shared().add(self)
-      let purchase = SSPurchase(itemIdentifier: self.itemIdentifier)
       self.purchaseStarted = true
       do {
         let (_, completed, response) = try await CKPurchaseController.shared().perform(
@@ -114,6 +118,24 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
     }
   }
 
+  @MainActor func preparePurchase(session: URLSession = .shared) async -> SSPurchase? {
+    guard !isCancelled, !isFinished else { return nil }
+    let task = Task {
+      await AppStoreUpdateOffer.fetch(
+        pageURL: pageURL, itemIdentifier: itemIdentifier,
+        bundleIdentifiers: AppStoreUpdateCheckerOperation.lookupBundleIdentifiers(
+          for: app.bundleIdentifier),
+        version: targetVersion, session: session)
+    }
+    offerTask = task
+    let offer = await task.value
+    offerTask = nil
+    guard !isCancelled, !isFinished else { return nil }
+    appStoreUpdateLogger.notice(
+      "Preparing item \(self.itemIdentifier) with Mac update offer: \(offer != nil)")
+    return SSPurchase(itemIdentifier: itemIdentifier, offer: offer)
+  }
+
   @MainActor private func preparationFailed(_ error: Error) {
     // No purchase has started. Remove the waiting operation without publishing
     // an update failure or a successful-install notification, then offer recovery.
@@ -122,8 +144,10 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
     UpdateInstallHelperAlert.shared.prepare(
       fallbackURL: pageURL,
       error: error as? InstallHelperError ?? .unavailable(error.localizedDescription)
-    ) { [app, itemIdentifier, pageURL] in
-      AppStoreUpdater.enqueueUpdate(for: app, appStoreIdentifier: itemIdentifier, pageURL: pageURL)
+    ) { [app, itemIdentifier, pageURL, targetVersion] in
+      AppStoreUpdater.enqueueUpdate(
+        for: app, appStoreIdentifier: itemIdentifier, pageURL: pageURL, targetVersion: targetVersion
+      )
     }
   }
 
@@ -131,6 +155,7 @@ final class AppStoreUpdateOperation: UpdateOperation, @unchecked Sendable {
     super.cancel()
     guard isCancelled else { return }
     Task { @MainActor in
+      self.offerTask?.cancel()
       if self.purchaseStarted, !self.isFinished {
         CKPurchaseController.shared().cancelPurchase(
           withProductID: NSNumber(value: self.itemIdentifier))
@@ -421,11 +446,10 @@ final class AppStoreDownloadArtifacts: Sendable {
 }
 
 extension SSPurchase {
-  fileprivate convenience init(itemIdentifier: UInt64) {
-    self.init(
-      buyParameters:
-        "productType=C&price=0&salableAdamId=\(itemIdentifier)&pg=default&appExtVrsId=0&pricingParameters=STDRDL"
-    )
+  fileprivate convenience init(itemIdentifier: UInt64, offer: AppStoreUpdateOffer?) {
+    let redownload =
+      "productType=C&price=0&salableAdamId=\(itemIdentifier)&pg=default&appExtVrsId=0&pricingParameters=STDRDL"
+    self.init(buyParameters: offer?.buyParameters ?? redownload)
 
     let downloadMetadata = SSDownloadMetadata(kind: "software")
     downloadMetadata.itemIdentifier = itemIdentifier
@@ -433,7 +457,7 @@ extension SSPurchase {
     self.downloadMetadata = downloadMetadata
     self.itemIdentifier = itemIdentifier
     self.isUpdate = true
-    self.isRedownload = true
+    self.isRedownload = offer == nil
   }
 }
 

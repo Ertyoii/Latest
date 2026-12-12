@@ -34,6 +34,79 @@ class AppStoreCheckerOperationTest: XCTestCase {
     XCTAssertNil(response, "A missing callback response must not be force-unwrapped by Swift")
   }
 
+  @MainActor
+  func testMacOfferPreparesAnUpdateAndStaleMetadataUsesTheOriginalRedownload() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AppStoreLookupURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let app = makeTestApp(name: "Kindle", version: "7.67", remoteVersion: "7.68")
+    let url = URL(string: "macappstore://apps.apple.com/us/app/id302584613?mt=12")!
+    for target in ["7.68", "7.69"] {
+      let operation = AppStoreUpdateOperation(
+        app: app.bundle, itemIdentifier: 302_584_613, pageURL: url, targetVersion: target)
+      let prepared = await operation.preparePurchase(session: session)
+      let purchase = try XCTUnwrap(prepared)
+      XCTAssertTrue(purchase.isUpdate)
+      XCTAssertEqual(purchase.itemIdentifier, 302_584_613)
+      XCTAssertEqual(purchase.downloadMetadata?.itemIdentifier, 302_584_613)
+      XCTAssertEqual(purchase.downloadMetadata?.kind, "software")
+      XCTAssertEqual(purchase.isRedownload, target != "7.68")
+      let redownload =
+        "productType=C&price=0&salableAdamId=302584613&pg=default&appExtVrsId=0&pricingParameters=STDRDL"
+      XCTAssertEqual(
+        purchase.buyParameters,
+        target == "7.68" ? AppStoreLookupURLProtocol.updateParams : redownload)
+    }
+  }
+
+  func testOfferRejectsUnrelatedAppsPlatformsVersionsAndUnexpectedPurchaseFields() {
+    let html = AppStoreLookupURLProtocol.productPage
+    for (original, replacement) in [
+      ("serialized-server-data", "unrelated-data"), ("com.example.Kindle", "com.example.Other"),
+      (#""adamId":"302584613""#, #""adamId":"1""#), (#""mac""#, #""iphone""#),
+      ("appExtVrsId=567", "appExtVrsId=568"), ("salableAdamId=302584613", "salableAdamId=1"),
+      ("SWUPD", "STDRDL"), ("price=0", "price=1"), ("price=0", "price=0&price=0"),
+      ("price=0", "price=0&unexpected=true"),
+    ] {
+      let modified = html.replacingOccurrences(of: original, with: replacement)
+      XCTAssertNil(
+        AppStoreUpdateOffer(
+          html: Data(modified.utf8), itemIdentifier: 302_584_613,
+          bundleIdentifiers: ["com.example.Kindle"], version: "7.68"),
+        "Accepted \(replacement)")
+    }
+  }
+
+  @MainActor
+  func testCancellingOfferLookupDoesNotPrepareAFallbackPurchase() async {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ControlledAppStoreURLProtocol.self]
+    let session = URLSession(configuration: config)
+    let control = ControlledAppStoreURLProtocol.Control(failure: nil, firstEmptyStatus: nil)
+    ControlledAppStoreURLProtocol.controls.withLock { $0["id123"] = control }
+    defer {
+      session.invalidateAndCancel()
+      ControlledAppStoreURLProtocol.controls.withLock { $0["id123"] = nil }
+    }
+    let app = makeTestApp(name: "Cancelled", version: "1", remoteVersion: "2")
+    let operation = AppStoreUpdateOperation(
+      app: app.bundle, itemIdentifier: 123,
+      pageURL: URL(string: "macappstore://apps.apple.com/app/id123")!,
+      targetVersion: "2")
+    let completed = expectation(description: "Offer lookup stopped")
+    let task = Task { @MainActor in
+      let purchase = await operation.preparePurchase(session: session)
+      XCTAssertNil(purchase)
+      completed.fulfill()
+    }
+    await fulfillment(of: [control.started], timeout: 2)
+    operation.cancel()
+    await fulfillment(of: [completed], timeout: 1)
+    await task.value
+    XCTAssertEqual(control.requestCount, 1)
+  }
+
   func testDownloadFieldsCanBeAbsentBeforeProgressStarts() {
     let download = SSDownload()
     download.metadata = nil
@@ -303,7 +376,8 @@ class AppStoreCheckerOperationTest: XCTestCase {
   func testSparseAndOutOfOrderStoreProgressKeepsTheLastMeasurement() {
     let app = makeTestApp(name: "Store progress", version: "1", remoteVersion: "2")
     let operation = AppStoreUpdateOperation(
-      app: app.bundle, itemIdentifier: 123, pageURL: AppStoreUpdateSettings.updatesPage)
+      app: app.bundle, itemIdentifier: 123, pageURL: AppStoreUpdateSettings.updatesPage,
+      targetVersion: "2")
     func receive(_ phase: Int64?, _ loaded: Int64, _ total: Int64) -> UpdateActionPresentation {
       operation.receiveProgress(phase: phase, loaded: loaded, total: total)
       return .make(for: app, progressState: operation.progressState)
@@ -337,7 +411,7 @@ class AppStoreCheckerOperationTest: XCTestCase {
     let installations = Mutex(0)
     let op = AppStoreUpdateOperation(
       app: app.bundle, itemIdentifier: 123, pageURL: AppStoreUpdateSettings.updatesPage,
-      downloadDirectory: directory
+      targetVersion: "2", downloadDirectory: directory
     ) { package, url, data in
       XCTAssertEqual(try package.readToEnd(), payload)
       XCTAssertEqual(url, app.fileURL)
@@ -460,7 +534,8 @@ class AppStoreCheckerOperationTest: XCTestCase {
     let app = makeTestApp(name: "Cancel fixture", version: "1", remoteVersion: "2")
     let url = URL(string: "macappstore://apps.apple.com/app/id123")!
     for userCancelled in [false, true] {
-      let operation = AppStoreUpdateOperation(app: app.bundle, itemIdentifier: 123, pageURL: url)
+      let operation = AppStoreUpdateOperation(
+        app: app.bundle, itemIdentifier: 123, pageURL: url, targetVersion: "2")
       if userCancelled { operation.cancel() }
       operation.finish(with: CancellationError())
       try await waitForHelper { operation.isFinished }
@@ -555,11 +630,31 @@ private final class EmptyAppStorePurchaseController: CKPurchaseController {
 
 /// Models two independent stale layers: a URL-keyed CDN and URLSession's HTTP cache.
 private final class AppStoreLookupURLProtocol: URLProtocol, @unchecked Sendable {
+  static let updateParams =
+    "productType=C&price=0&salableAdamId=302584613&pricingParameters=SWUPD&pg=default&appExtVrsId=567"
+  static let productPage = """
+    <script type="application/json" id="serialized-server-data">
+    {"data":[{"data":{
+      "lockup":{"adamId":"302584613","bundleId":"com.example.Kindle"},
+      "pageMetrics":{"pageRenderFields":{"platformContext":"mac"}},
+      "shelfMapping":{"mostRecentVersion":{"seeAllAction":{"pageData":{
+        "shelves":[{"items":[{"primarySubtitle":"7.68"}]}]
+      }}}},
+      "externalVersionIdentifier":567,"updateBuyParams":"\(updateParams)"
+    }}]}
+    </script>
+    """
+
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
   override func startLoading() {
     let url = request.url!
+    if url.host == "apps.apple.com" {
+      XCTAssertEqual(url.absoluteString, "https://apps.apple.com/us/app/id302584613?platform=mac")
+      respond(with: Self.productPage)
+      return
+    }
     let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
     let hasFreshURL = items.contains { $0.name == "t" && $0.value?.isEmpty == false }
     let bypassesLocalCache = request.cachePolicy == .reloadIgnoringLocalCacheData
@@ -573,10 +668,14 @@ private final class AppStoreLookupURLProtocol: URLProtocol, @unchecked Sendable 
       "currentVersionReleaseDate":"2026-10-02T03:19:36Z",
       "trackViewUrl":"https://apps.apple.com/us/app/id302584613","trackId":302584613}]}
       """
+    respond(with: body)
+  }
+
+  private func respond(with body: String) {
     client?.urlProtocol(
       self,
       didReceive: HTTPURLResponse(
-        url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+        url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
       cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data(body.utf8))
     client?.urlProtocolDidFinishLoading(self)
@@ -612,7 +711,7 @@ private final class ControlledAppStoreURLProtocol: URLProtocol, @unchecked Senda
     let identifier =
       URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first {
         $0.name == "bundleId"
-      }?.value ?? ""
+      }?.value ?? request.url!.lastPathComponent
     guard let control = Self.controls.withLock({ $0[identifier] }) else { return }
     let isFirst = control.record(self)
     if isFirst { control.started.fulfill() }
