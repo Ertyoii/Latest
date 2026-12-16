@@ -6,6 +6,7 @@
 //  Copyright © 2022 Max Langer. All rights reserved.
 //
 
+import Combine
 import Foundation
 import OSLog
 
@@ -50,6 +51,7 @@ class AppLibrary: @unchecked Sendable {
   private let cache: AppInventoryCache?
   private let previewHandler: UpdateHandler
   private let bundleCollector: @Sendable (URL) -> [App.Bundle]
+  private var discordLaunch: AnyCancellable?
 
   /// Initializes the library with the given handler for updates.
   typealias DirectoryStoreFactory =
@@ -70,6 +72,15 @@ class AppLibrary: @unchecked Sendable {
     self.bundleCollector = bundleCollector
     self.directoryStoreFactory = directoryStoreFactory
     self.updateHandler = handler
+    let discord = InstalledAppVersion.discordIdentifier
+    discordLaunch = ApplicationLocations.observeLaunch(of: discord) { [weak self] in
+      self?.stateQueue.async { [weak self] in
+        guard let self else { return }
+        for directory in self.directories.values {
+          directory.refreshApplications(withIdentifier: discord)
+        }
+      }
+    }
   }
 
   private let stateQueue = DispatchQueue(label: "AppLibraryStateQueue")
