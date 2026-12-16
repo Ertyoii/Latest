@@ -353,6 +353,99 @@ final class BundleCollectorTest: XCTestCase {
     XCTAssertEqual(BundleCollector.collectBundle(at: app)?.source, App.Source.none)
   }
 
+  func testDiscordUsesRunningHostForUpdateChecksAndKeepsLauncherIdentity() throws {
+    let root = try makeTemporaryDirectory()
+    let launcher = try makeDiscordLauncher(in: root)
+    let active = try makeDiscordHost("0.0.428", in: root)
+    let other = try makeDiscordHost("0.0.429", in: root)
+    let resolved = InstalledAppVersion.resolve(for: launcher, applicationSupport: root) { id in
+      XCTAssertEqual(id, "com.hnc.Discord")
+      return ApplicationLocations(running: [active], registered: [other, active])
+    }
+    XCTAssertEqual(resolved.version.versionNumber, "0.0.428")
+    XCTAssertNil(resolved.version.buildNumber)
+    XCTAssertEqual(resolved.fileURL, launcher.fileURL)
+    XCTAssertEqual(resolved.source, launcher.source)
+    XCTAssertGreaterThan(resolved.modificationDate, launcher.modificationDate)
+
+    func offer(_ version: String) -> App.Update {
+      App.Update(
+        app: launcher, remoteVersion: Version(versionNumber: version, buildNumber: nil),
+        minimumOSVersion: nil, source: .homebrew, date: nil, releaseNotes: nil,
+        updateAction: .external(label: "Discord", block: { _ in }))
+    }
+    let suite = "BundleCollectorTest.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = AppDataStore(userDefaults: defaults)
+    _ = store.set(.success(offer("0.0.428")), for: launcher)
+    XCTAssertEqual(store.updateCounts.total, 1)
+    let current = store.set(appBundle: resolved)
+    XCTAssertEqual(store.updateCounts.total, 0)
+    XCTAssertFalse(current.updateAvailable)
+    XCTAssertTrue(offer("0.0.429").sanitized(for: resolved).updateAvailable)
+  }
+
+  func testClosedDiscordRequiresOneIntactRegisteredHostInItsOwnSupportDirectory() throws {
+    let root = try makeTemporaryDirectory()
+    let launcher = try makeDiscordLauncher(in: root)
+    let host = try makeDiscordHost("0.0.428", in: root)
+    let older = try makeDiscordHost("0.0.426", in: root)
+    let other = try makeDiscordHost("0.0.429", in: makeTemporaryDirectory())
+    func resolve(_ registered: [URL]) -> App.Bundle {
+      InstalledAppVersion.resolve(for: launcher, applicationSupport: root) { _ in
+        ApplicationLocations(running: [], registered: registered)
+      }
+    }
+    XCTAssertTrue(resolve([other, older]) === launcher)
+    XCTAssertTrue(resolve([host, older]) === launcher)
+    XCTAssertEqual(resolve([launcher.fileURL, host, other]).version.versionNumber, "0.0.428")
+    let executable = host.appending(path: "Contents/MacOS/Discord")
+    try FileManager.default.removeItem(at: executable)
+    XCTAssertTrue(resolve([host]) === launcher)
+    try makeDiscordExecutable(in: host)
+    try writeInfoPlist(forAppAt: host, info: discordInfo("0.0.430"))
+    XCTAssertTrue(resolve([host]) === launcher)
+    var wrongApp = discordInfo("0.0.428")
+    wrongApp["CFBundleIdentifier"] = "com.hnc.DiscordCanary"
+    try writeInfoPlist(forAppAt: host, info: wrongApp)
+    XCTAssertTrue(resolve([host]) === launcher)
+    try writeInfoPlist(forAppAt: host, info: discordInfo("0.0.428"))
+    try FileManager.default.removeItem(
+      at: launcher.fileURL.appending(path: "Contents/Resources/launcher.conf"))
+    XCTAssertTrue(resolve([host]) === launcher)
+  }
+
+  func testDiscordLaunchRefreshesOnlyItsLauncherEvenDuringInitialDiscovery() throws {
+    let root = try makeTemporaryDirectory()
+    let launcher = try makeDiscordLauncher(in: root)
+    let host = try makeDiscordHost("0.0.428", in: root)
+    let other = App.Bundle(
+      version: Version(versionNumber: "1", buildNumber: nil), name: "Other",
+      bundleIdentifier: "test.other", fileURL: root.appending(path: "Other.app"), source: .none)
+    let started = expectation(description: "Initial collection has old version")
+    let resume = DispatchSemaphore(value: 0)
+    let changed = expectation(description: "New host published")
+    let directory = AppDirectory(
+      url: root, notifyOnInitialCollection: false,
+      bundleCollector: { _ in
+        started.fulfill()
+        _ = resume.wait(timeout: .now() + 2)
+        return [launcher, other]
+      }, updateHandler: { changed.fulfill() })
+    wait(for: [started], timeout: 2)
+    directory.refreshApplications(withIdentifier: "com.hnc.Discord") { url in
+      XCTAssertEqual(url, launcher.fileURL)
+      return InstalledAppVersion.resolve(for: launcher, applicationSupport: root) { _ in
+        ApplicationLocations(running: [host], registered: [])
+      }
+    }
+    resume.signal()
+    wait(for: [changed], timeout: 2)
+    XCTAssertEqual(directory.bundles.map(\.version.versionNumber), ["0.0.428", "1"])
+    XCTAssertTrue(directory.bundles.last === other)
+  }
+
   func testObsidianUsesValidatedNewerPayloadAndDoesNotReuseInstallerBuildNumber() throws {
     let directory = try makeTemporaryDirectory()
     let updates = directory.appendingPathComponent("obsidian")
@@ -779,6 +872,43 @@ private final class LibraryDirectoryStore: AppDirectoryStoring, Sendable {
 }
 
 extension BundleCollectorTest {
+  private func discordInfo(_ version: String) -> [String: String] {
+    [
+      "CFBundleIdentifier": "com.hnc.Discord", "CFBundleName": "Discord",
+      "CFBundleExecutable": "Discord", "CFBundleShortVersionString": version,
+      "CFBundleVersion": version,
+    ]
+  }
+
+  private func makeDiscordLauncher(in root: URL) throws -> App.Bundle {
+    let url = try makeAppBundle(named: "Discord", in: root, info: discordInfo("0.0.427"))
+    let config = url.appending(path: "Contents/Resources/launcher.conf")
+    try FileManager.default.createDirectory(
+      at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("channel = \"stable\"".utf8).write(to: config)
+    return App.Bundle(
+      version: Version(versionNumber: "0.0.427", buildNumber: "0.0.427"), name: "Discord",
+      bundleIdentifier: "com.hnc.Discord", fileURL: url, source: .none,
+      modificationDate: .distantPast)
+  }
+
+  private func makeDiscordHost(_ version: String, in root: URL) throws -> URL {
+    let app = try makeAppBundle(
+      named: "Discord",
+      in: root.appending(path: "discord/app-\(version)", directoryHint: .isDirectory),
+      info: discordInfo(version))
+    try makeDiscordExecutable(in: app)
+    return app
+  }
+
+  private func makeDiscordExecutable(in app: URL) throws {
+    let file = app.appending(path: "Contents/MacOS/Discord")
+    try FileManager.default.createDirectory(
+      at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data([1]).write(to: file)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+  }
+
   private func makeTemporaryDirectory() throws -> URL {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
       UUID().uuidString, isDirectory: true)

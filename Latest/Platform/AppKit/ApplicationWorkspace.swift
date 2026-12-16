@@ -8,6 +8,35 @@
 //  Licensed under GPL-3.0; see LICENSE.md.
 
 import AppKit
+import Combine
+
+/// Discovery runs off the main actor and only needs file URLs, not live app objects.
+struct ApplicationLocations {
+  let candidates: [URL]
+
+  init(running: [URL], registered: @autoclosure () -> [URL]) {
+    candidates = running.isEmpty ? registered() : running
+  }
+
+  static func lookup(_ identifier: String) -> Self {
+    Self(
+      running: NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+        .compactMap(\.bundleURL),
+      registered: NSWorkspace.shared.urlsForApplications(withBundleIdentifier: identifier))
+  }
+
+  static func observeLaunch(of identifier: String, perform: @escaping @Sendable () -> Void)
+    -> AnyCancellable
+  {
+    NSWorkspace.shared.notificationCenter.publisher(
+      for: NSWorkspace.didLaunchApplicationNotification
+    )
+    .sink { notification in
+      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+      if app?.bundleIdentifier == identifier { perform() }
+    }
+  }
+}
 
 /// Narrow boundary for process-wide macOS actions initiated by app features.
 /// Domain values and view models describe the intent; AppKit performs it here.

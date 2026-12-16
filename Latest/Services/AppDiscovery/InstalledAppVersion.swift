@@ -4,9 +4,20 @@ import Synchronization
 /// Some vendors update their payload without updating the outer bundle's plist.
 /// Read their installed metadata without executing an application's code during a scan.
 enum InstalledAppVersion {
-  static func resolve(for bundle: App.Bundle, applicationSupport: URL? = nil) -> App.Bundle {
+  static let discordIdentifier = "com.hnc.Discord"
+
+  static func resolve(
+    for bundle: App.Bundle, applicationSupport: URL? = nil,
+    locations: (String) -> ApplicationLocations = ApplicationLocations.lookup
+  ) -> App.Bundle {
     let payload: (String, URL)?
     switch bundle.bundleIdentifier {
+    case discordIdentifier:
+      let config = bundle.fileURL.appending(path: "Contents/Resources/launcher.conf")
+      guard FileSystemItemSignature(url: config)?.isRegularFile == true else { return bundle }
+      payload = discordPayload(
+        for: bundle, applicationSupport: applicationSupport ?? URL.applicationSupportDirectory,
+        locations: locations(discordIdentifier))
     case "md.obsidian":
       // Looking up the user's home directory for every other app can cost
       // more than checking its entire cached file signature.
@@ -27,6 +38,37 @@ enum InstalledAppVersion {
       version: Version(versionNumber: number, buildNumber: nil), name: bundle.name,
       bundleIdentifier: bundle.bundleIdentifier, fileURL: bundle.fileURL, source: bundle.source,
       modificationDate: max(bundle.modificationDate, date))
+  }
+
+  /// Discord's launcher and host share an identifier. Prefer the running host.
+  /// When Discord is closed, multiple registered hosts can include rollback copies.
+  private static func discordPayload(
+    for bundle: App.Bundle, applicationSupport: URL, locations: ApplicationLocations
+  ) -> (String, URL)? {
+    let directory = applicationSupport.appending(path: "discord", directoryHint: .isDirectory)
+      .standardizedFileURL
+    var selected: (number: String, plist: URL)?
+    for url in Set(locations.candidates)
+    where url.isFileURL && url.lastPathComponent == "Discord.app" {
+      let parent = url.deletingLastPathComponent().standardizedFileURL
+      guard parent.deletingLastPathComponent() == directory,
+        parent.lastPathComponent.hasPrefix("app-")
+      else { continue }
+      let number = String(parent.lastPathComponent.dropFirst(4))
+      let executable = url.appending(path: "Contents/MacOS/Discord", directoryHint: .notDirectory)
+      guard isVersion(number), let info = Bundle.infoDictionary(forAppAt: url),
+        info["CFBundleIdentifier"] as? String == discordIdentifier,
+        info["CFBundleShortVersionString"] as? String == number,
+        info["CFBundleExecutable"] as? String == "Discord",
+        FileSystemItemSignature(url: executable)?.isRegularFile == true,
+        FileManager.default.isExecutableFile(atPath: executable.path)
+      else { continue }
+      guard selected == nil else { return nil }
+      selected = (number, url.appending(path: "Contents/Info.plist"))
+    }
+    guard let selected else { return nil }
+    let host = Version(versionNumber: selected.number, buildNumber: nil)
+    return bundle.version.comparisonForUpdate(to: host) == .older ? selected : nil
   }
 
   private static func obsidianPayload(for bundle: App.Bundle, applicationSupport: URL)

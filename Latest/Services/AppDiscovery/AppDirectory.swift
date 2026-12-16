@@ -158,6 +158,29 @@ final class AppDirectory: @unchecked Sendable {
     collectBundles(notifyHandler: false, completion: completion)
   }
 
+  /// A launcher can switch hosts without writing anything in this directory.
+  /// Serialize the reread with directory walks so an older walk cannot undo it.
+  func refreshApplications(
+    withIdentifier identifier: String,
+    collect: @escaping @Sendable (URL) -> App.Bundle? = BundleCollector.collectBundle
+  ) {
+    collectionQueue.async { [self] in
+      var current = bundles
+      var changed = false
+      for (index, bundle) in current.enumerated() where bundle.bundleIdentifier == identifier {
+        guard let refreshed = collect(bundle.fileURL), refreshed.bundleIdentifier == identifier,
+          !refreshed.matchesMetadata(of: bundle)
+        else { continue }
+        current[index] = refreshed
+        changed = true
+      }
+      if changed {
+        collectedBundles.withLock { $0 = current }
+        handler()
+      }
+    }
+  }
+
   /// Triggers an update run
   private func collectBundles(notifyHandler: Bool = true, completion: RefreshCompletion? = nil) {
     let request = CollectionRequest(

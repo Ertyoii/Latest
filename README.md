@@ -71,7 +71,7 @@ The detail header updates immediately. Keyboard navigation waits for selection t
 - **Mac App Store.** Click Update to install in Latest. If macOS requires helper approval, Latest prompts once for the batch and continues when you return. Other updates can proceed. The detail header shows downloaded bytes and installation progress. A failed update offers Retry and the app’s Store page. Choose the App Store in General settings to send all Store updates there. Wrapped iOS apps always open there.
 - **Sparkle.** If an app declines to quit, save your work and click Retry. Cancellation is unavailable after Sparkle takes over installation.
 - **Standalone apps.** Latest can replace Docker Desktop, Telegram Desktop, Zed, Chrome, Bruno, 1Password and Delta. It fetches fresh metadata, verifies available checksums, signing identity, architecture and minimum OS, and keeps the original until replacement succeeds. Running apps require confirmation to quit and reopen. Homebrew downloads require the expected cask and bundle identifier.
-- **Discord.** Its native updater manages both the installed app and cached bundles to avoid a rollback.
+- **Discord.** The launcher in Applications can show an older version than the app you run. Latest checks the running copy and refreshes it when Discord launches. When Discord is closed, Latest uses a newer copy only if macOS lists one valid host in Discord’s Application Support folder. Discord handles installation through its own updater.
 - **Obsidian.** Latest reads the ASAR version and verifies public payload checksums and RSA signatures. Authenticated updates open Obsidian. Incompatible launchers open the official installer page.
 
 ## Release notes
