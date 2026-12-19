@@ -21,7 +21,7 @@ final class LiveAppStoreUpdateService: AppStoreUpdateServicing {
   private init() {}
 
   var alwaysUsesManualUpdates: Bool {
-    AppStoreUpdateSettings.alwaysPerformManualUpdates.active
+    AppStoreUpdateSettings.installer() != .latest
   }
 
 }

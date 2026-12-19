@@ -223,6 +223,10 @@ private struct ReleaseNotesHeaderControls: View {
   let app: App
   let showsSupportStatus: Bool
   @StateObject private var action: UpdateActionViewModel
+  @AppStorage(AppStoreUpdateSettings.alwaysPerformManualUpdates.rawValue)
+  private var useAppStore = false
+  @AppStorage(AppStoreUpdateSettings.pressUpdateInAppStore.rawValue)
+  private var assist = false
 
   init(app: App, showsSupportStatus: Bool, updating: any AppUpdating) {
     self.app = app
@@ -230,7 +234,20 @@ private struct ReleaseNotesHeaderControls: View {
     _action = StateObject(wrappedValue: UpdateActionViewModel(app: app, updating: updating))
   }
 
+  private var preview: App.Update.UpdateAction? {
+    guard #available(macOS 27.3, *), useAppStore, assist, app.bundle.source == .appStore,
+      app.updateAvailable, action.presentation == .update,
+      case .builtIn(let preview, _) = app.updateAction
+    else { return nil }
+    return preview
+  }
+
   var body: some View {
+    let preview = self.preview
+    let notice =
+      preview == nil
+      ? nil
+      : AppStoreHandoff.shared.notice(for: app.bundle, version: app.remoteVersion?.versionNumber)
     Group {
       VStack(alignment: .leading, spacing: 0) {
         appTitle
@@ -252,10 +269,11 @@ private struct ReleaseNotesHeaderControls: View {
         GeometryReader { geometry in
           Group {
             if app.usesBuiltInUpdater || app.source == .guidedInstaller,
-              let status = action.presentation.activityStatus
+              let status = action.presentation.activityStatus ?? notice?.message
             {
               Text(verbatim: status)
                 .monospacedDigit()
+                .help(status)
                 .accessibilityIdentifier("update.activity-status")
             } else if let date = app.latestUpdateDate {
               Text(date, format: .dateTime.year().month(.wide).day())
@@ -270,7 +288,13 @@ private struct ReleaseNotesHeaderControls: View {
       .offset(y: VisualMetrics.detailMetadataVerticalOffset)
       .layoutPriority(1)
 
-      UpdateActionView(viewModel: action)
+      UpdateActionView(viewModel: action, handoff: notice)
+        .contextMenu {
+          if let preview, notice == nil || notice?.result?.attempted == false {
+            Button("Check Without Updating") { preview(app.bundle) }
+              .accessibilityIdentifier("update.inspect-app-store")
+          }
+        }
     }
   }
 

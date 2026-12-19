@@ -17,6 +17,10 @@ struct GeneralSettingsView: View {
 
   @AppStorage(AppStoreUpdateSettings.alwaysPerformManualUpdates.rawValue)
   private var useAppStore = false
+  @AppStorage(AppStoreUpdateSettings.pressUpdateInAppStore.rawValue)
+  private var pressUpdateInStore = false
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var hasAccess = false
 
   var body: some View {
     settingsForm.padding(20)
@@ -34,16 +38,43 @@ struct GeneralSettingsView: View {
       }
 
       GroupBox {
-        HStack {
-          Text("Install App Store updates with")
-          Spacer(minLength: 16)
-          Picker("Install App Store updates with", selection: $useAppStore) {
-            Text("Latest").tag(false)
-            Text("App Store").tag(true)
+        VStack(alignment: .leading, spacing: 12) {
+          HStack {
+            Text("Install App Store updates with")
+            Spacer(minLength: 16)
+            Picker("Install App Store updates with", selection: $useAppStore) {
+              Text("Latest").tag(false)
+              Text("App Store").tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 150)
           }
-          .labelsHidden()
-          .pickerStyle(.segmented)
-          .frame(width: 150)
+
+          if #available(macOS 27.3, *), useAppStore {
+            Divider()
+            preferenceOption(
+              title: String(localized: "Start individual updates with one click"),
+              description: String(
+                localized:
+                  "Latest checks the app and version in the background, then presses Update once. Right-click Update to check without installing."
+              ),
+              isOn: $pressUpdateInStore)
+            if pressUpdateInStore && !hasAccess {
+              Button("Request App Store Access…") { AppStoreHandoff.requestAccess() }
+                .controlSize(.small)
+                .onAppear { hasAccess = AppStoreHandoff.hasAccess }
+              Text("In System Settings, allow Latest to control only the App Store.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+        }
+        .onChange(of: scenePhase) { _, phase in
+          if phase == .active && useAppStore && pressUpdateInStore {
+            hasAccess = AppStoreHandoff.hasAccess
+          }
         }
         .padding(10)
       }

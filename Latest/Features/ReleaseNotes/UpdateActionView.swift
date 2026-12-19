@@ -83,11 +83,13 @@ final class UpdateActionViewModel: ObservableObject {
 
 struct UpdateActionView: View {
   @ObservedObject var viewModel: UpdateActionViewModel
+  var handoff: AppStoreHandoff.Notice?
 
   var body: some View {
     UpdateActionSurface(
       app: viewModel.app,
       presentation: viewModel.presentation,
+      handoff: handoff,
       performAction: viewModel.performAction, openAppStore: viewModel.openAppStore
     )
     .alert(
@@ -121,19 +123,33 @@ struct UpdateActionView: View {
 struct UpdateActionSurface: View {
   let app: App
   let presentation: UpdateActionPresentation
+  let handoff: AppStoreHandoff.Notice?
   let performAction: () -> Void
   let openAppStore: (URL) -> Void
 
   init(
     app: App,
     presentation: UpdateActionPresentation,
+    handoff: AppStoreHandoff.Notice? = nil,
     performAction: @escaping () -> Void,
     openAppStore: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
   ) {
     self.app = app
     self.presentation = presentation
+    self.handoff = handoff
     self.performAction = performAction
     self.openAppStore = openAppStore
+  }
+
+  private var storeLink: URL? {
+    if case .appStoreFailed(_, let url) = presentation { return url }
+    guard let handoff, handoff.result != nil, handoff.result != .verified else { return nil }
+    return handoff.pageURL
+  }
+
+  private var control: UpdateActionPresentation {
+    guard let handoff, handoff.result == nil else { return presentation }
+    return .waiting(handoff.message)
   }
 
   var body: some View {
@@ -144,15 +160,17 @@ struct UpdateActionSurface: View {
       }
       UpdateActionControl(
         app: app,
-        presentation: presentation,
+        presentation: control,
         performAction: performAction
       )
+      .disabled(handoff?.result?.attempted == true)
+      .opacity(handoff?.result?.attempted == true ? 0.5 : 1)
       .frame(
         width: VisualMetrics.detailUpdateButtonWidth,
         height: VisualMetrics.detailUpdateButtonHeight
       )
 
-      if case .appStoreFailed(_, let url) = presentation {
+      if let url = storeLink {
         Button("Open App Store") { openAppStore(url) }
           .buttonStyle(.link)
           .controlSize(.small)
