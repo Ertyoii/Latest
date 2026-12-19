@@ -135,18 +135,37 @@ struct SupportStatusInfoView: View {
         value:
           "Latest can download and verify the official installer. Follow the vendor’s instructions to finish. Latest then checks the installed version.",
         comment: "Guided installation")
-    case .launch:
+    case .launch where app.updateAvailable:
       return NSLocalizedString(
         "LaunchSupportDescription",
         value:
-          "The app is closed and a signed update is ready. Latest can open the original launcher and confirm which version starts.",
+          "A signed update is ready. Open the app from Latest to apply it and verify the version. Update All skips this step.",
         comment: "Activate a staged update")
-    case .restart:
+    case .restart where app.updateAvailable:
       return NSLocalizedString(
         "RestartSupportDescription",
         value:
           "The app has downloaded an update. Latest can restart it and check which version opened. Update All skips this step.",
         comment: "Staged update support")
+    case .vendorDownload, .launch, .restart:
+      if app.bundleIdentifier == "com.hnc.Discord" {
+        return NSLocalizedString(
+          "DiscordSupport",
+          value:
+            "Discord downloads its own updates. Once a signed update is ready, refresh Latest to open or restart Discord and verify the version. Update All skips this step.",
+          comment: "Discord downloads releases for activation in Latest")
+      }
+      return NSLocalizedString(
+        "ObsidianSupport",
+        value:
+          "Download early access updates in Obsidian. Leave it running and refresh Latest to restart Obsidian and verify the version. Update All skips this step.",
+        comment: "Obsidian handles authenticated downloads")
+    case .sparkle where app.externalUpdaterName != nil:
+      return NSLocalizedString(
+        "SparkleInformationSupport",
+        value:
+          "Latest can install regular updates. For this release, the developer provides information only. Open it separately to review the upgrade options.",
+        comment: "Informational Sparkle release without an installable update")
     case .vendorPackage:
       return NSLocalizedString(
         "PackageSupportDescription",
@@ -161,18 +180,12 @@ struct SupportStatusInfoView: View {
         comment: "Managed cask support")
     case .homebrew, .vendor:
       switch app.bundleIdentifier {
-      case "com.hnc.Discord":
-        return NSLocalizedString(
-          "DiscordSupport",
-          value:
-            "Discord downloads its own updates. After it prepares a signed copy, refresh Latest to open or restart Discord and check the new version.",
-          comment: "Discord has not staged an eligible update")
       case "md.obsidian":
         return NSLocalizedString(
-          "ObsidianSupport",
+          "ObsidianInstallerSupport",
           value:
-            "Download early access releases in Obsidian, then refresh Latest. If the desktop installer is too old, use the official installer.",
-          comment: "Obsidian handles authenticated downloads")
+            "This release requires a newer desktop installer. Install the latest desktop version from Obsidian’s website first.",
+          comment: "Obsidian desktop installer is too old")
       case "com.adobe.Acrobat.Pro":
         return NSLocalizedString(
           "AcrobatSupport",

@@ -81,7 +81,7 @@ enum ObsidianUpdate {
         UpdateQueue.shared.addOperation(ObsidianUpdateOperation(app: app, release: release))
       }
     } else if release.isEarlyAccess && compatible {
-      source = .vendor
+      source = .vendorDownload
       // Catalyst downloads require Obsidian's authenticated session. Keep its
       // credentials in Obsidian and let its own updater download these releases.
       action = .external(label: bundle.name) { app in

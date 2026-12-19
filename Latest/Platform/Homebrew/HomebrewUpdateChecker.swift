@@ -105,7 +105,9 @@ struct HomebrewUpdateChecker: Sendable {
           AppDownloadUpdateOperation(app: app, source: downloadSource, version: expected))
       }
     } else {
-      source = .homebrew
+      source =
+        entry.token == "discord" && StagedAppUpdate.supportsDiscord(bundle)
+        ? .vendorDownload : .homebrew
       action = Self.vendorAction(for: bundle, token: entry.token)
     }
     return App.Update(

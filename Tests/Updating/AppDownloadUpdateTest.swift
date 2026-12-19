@@ -364,8 +364,24 @@ final class AppDownloadUpdateTest: XCTestCase {
       let update = try ObsidianUpdate.update(for: app, release: release)
       XCTAssertTrue(update.updateAvailable)
       XCTAssertEqual(update.externalUpdaterName, label)
-      XCTAssertEqual(update.source, label == nil ? .directDownload : .vendor)
+      let compatible = label != "Obsidian Installer"
+      XCTAssertEqual(update.source.supportState, compatible ? .full : .limited)
+      XCTAssertEqual(
+        update.source, compatible ? (preview ? .vendorDownload : .directDownload) : .vendor)
       XCTAssertEqual(update.usesBuiltInUpdater, label == nil)
+      let item = App(bundle: app, update: .success(update), isIgnored: false)
+      XCTAssertEqual(item.supportsInAppUpdates, compatible)
+      XCTAssertEqual(item.allowsBulkUpdate, label == nil)
+      XCTAssertEqual(item.opensExternalUpdater, label != nil)
+      if preview && compatible {
+        let currentRelease = ObsidianUpdate.Release(
+          minimumVersion: release.minimumVersion, latestVersion: "1.9.1",
+          downloadUrl: release.downloadUrl, hash: release.hash, signature: release.signature,
+          isEarlyAccess: true)
+        let current = try ObsidianUpdate.update(for: app, release: currentRelease)
+        XCTAssertFalse(current.updateAvailable)
+        XCTAssertEqual(current.source.supportState, .full)
+      }
       XCTAssertNotNil(update.releaseNotes)
     }
   }

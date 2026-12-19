@@ -28,6 +28,9 @@ extension App {
     /// A specific installation managed by Homebrew.
     case managedCask
 
+    /// The vendor downloads releases that Latest can activate once they are ready.
+    case vendorDownload
+
     /// The running vendor app has already staged this update.
     case restart
 
@@ -56,7 +59,7 @@ extension App.Source {
   // Referenced by supportState and presentation; the analyzer misses contextual cases.
   // swiftlint:disable:next unused_declaration
   enum SupportState: Sendable {
-    /// The source is fully supported, including in-app updates.
+    /// Latest can perform updates for this installation, possibly with prerequisites.
     case full
 
     /// There is some update information available, but it may be incomplete. In-app updates do not work.
@@ -73,7 +76,8 @@ extension App.Source {
     switch self {
     case .none:
       return .none
-    case .sparkle, .appStore, .directDownload, .managedCask, .restart, .launch, .vendorPackage:
+    case .sparkle, .appStore, .directDownload, .managedCask, .vendorDownload, .restart, .launch,
+      .vendorPackage:
       return .full
     case .localBuild:
       return .local

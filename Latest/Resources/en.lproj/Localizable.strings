@@ -143,7 +143,7 @@
 "RevealComponent" = "Show in Finder";
 "CompanionApps" = "Related components";
 "GuidedSupportDescription" = "Latest can download and verify the official installer. Follow the vendor’s instructions to finish. Latest then checks the installed version.";
-"LaunchSupportDescription" = "The app is closed and a signed update is ready. Latest can open the original launcher and confirm which version starts.";
+"LaunchSupportDescription" = "A signed update is ready. Open the app from Latest to apply it and verify the version. Update All skips this step.";
 "RestartSupportDescription" = "The app has downloaded an update. Latest can restart it and check which version opened. Update All skips this step.";
 "PackageSupportDescription" = "Latest can install the vendor’s signed package with your approval. Start this update separately from Update All.";
 "ManagedCaskDescription" = "Homebrew manages this copy. Latest can ask Homebrew to upgrade it and verify the installed version.";
@@ -163,8 +163,10 @@
 "RestartAction" = "Restart";
 "OfficialInstaller" = "Installer";
 "ViewForkReleases" = "View Releases";
-"DiscordSupport" = "Discord downloads its own updates. After it prepares a signed copy, refresh Latest to open or restart Discord and check the new version.";
-"ObsidianSupport" = "Download early access releases in Obsidian, then refresh Latest. If the desktop installer is too old, use the official installer.";
+"DiscordSupport" = "Discord downloads its own updates. Once a signed update is ready, refresh Latest to open or restart Discord and verify the version. Update All skips this step.";
+"ObsidianSupport" = "Download early access updates in Obsidian. Leave it running and refresh Latest to restart Obsidian and verify the version. Update All skips this step.";
+"ObsidianInstallerSupport" = "This release requires a newer desktop installer. Install the latest desktop version from Obsidian’s website first.";
+"SparkleInformationSupport" = "Latest can install regular updates. For this release, the developer provides information only. Open it separately to review the upgrade options.";
 "AcrobatSupport" = "Latest checks the registered Adobe channel. To update this copy, open Acrobat and choose Help → Check for Updates.";
 "MagicianSupport" = "Latest checks the Mac app version in Homebrew. Use Samsung Magician to update the app. Drive firmware is managed separately.";
 "KindleSupport" = "Amazon distributes Send to Kindle and USB File Manager together. Get the Mac installer from Amazon to update the suite.";

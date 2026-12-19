@@ -101,7 +101,7 @@ extension App {
     update?.source ?? bundle.source
   }
 
-  /// Whether the app can be updated within Latest.
+  /// Whether Latest can check this app for updates.
   var supported: Bool {
     source != .none && source != .localBuild
   }
@@ -130,6 +130,11 @@ extension App {
   /// Whether the update is performed using a built in updater.
   var usesBuiltInUpdater: Bool {
     self.update?.usesBuiltInUpdater ?? false
+  }
+
+  /// Visibility includes apps that need to download a release before Latest can activate it.
+  var supportsInAppUpdates: Bool {
+    usesBuiltInUpdater || source == .vendorDownload
   }
 
   var allowsBulkUpdate: Bool {

@@ -36,6 +36,13 @@ struct StagedAppUpdate: Sendable {
   let payload: URL
   let signature: FileSystemItemSignature
 
+  static func supportsDiscord(_ app: App.Bundle) -> Bool {
+    app.bundleIdentifier == VendorApplication.discord.rawValue
+      && app.fileURL.lastPathComponent == "Discord.app"
+      && VendorApplication.numericVersion(app.version.versionNumber) != nil
+      && stableLauncher(app.fileURL)
+  }
+
   static func available(
     for app: App.Bundle, vendor: VendorApplication, version: Version,
     support: URL = .applicationSupportDirectory,
@@ -51,10 +58,7 @@ struct StagedAppUpdate: Sendable {
     let marker: URL
     switch vendor {
     case .discord:
-      guard app.fileURL.lastPathComponent == "Discord.app",
-        let current = app.version.versionNumber, VendorApplication.numericVersion(current) != nil,
-        stableLauncher(app.fileURL)
-      else { return nil }
+      guard supportsDiscord(app), let current = app.version.versionNumber else { return nil }
       if let process {
         guard process.url.path == discordHost(current, in: support).path,
           matchesDiscordHost(at: process.url, number: current)
