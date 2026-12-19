@@ -474,6 +474,32 @@ final class BundleCollectorTest: XCTestCase {
       try archive.write(to: updates.appendingPathComponent(filename))
     }
     try writeArchive(filename: "obsidian-1.14.4.asar", version: "1.14.4")
+    let running = VendorProcess(
+      pid: 24, url: app.fileURL, launched: Date(timeIntervalSince1970: 1_700_000_000))
+    let log = updates.appending(path: "obsidian.log")
+    let main = app.fileURL.appending(path: "Contents/Resources/obsidian.asar")
+    try Data("2023-11-14 22:13:21 Loaded main app package \(main.path)\n".utf8).write(to: log)
+    XCTAssertNil(
+      InstalledAppVersion.obsidianPayload(
+        for: app, applicationSupport: directory, runningSince: running.launched))
+    let targetVersion = Version(versionNumber: "1.14.4", buildNumber: nil)
+    let staged = StagedAppUpdate.available(
+      for: app, vendor: .obsidian, version: targetVersion, support: directory,
+      running: { _ in running })
+    XCTAssertNotNil(staged)
+    let latest = updates.appending(path: "obsidian-1.14.4.asar")
+    try Data("2023-11-14 22:13:22 Loaded updated app \(latest.path)\n".utf8).write(to: log)
+    XCTAssertEqual(
+      ObsidianRuntime.loaded(since: running.launched, directory: updates, app: app.fileURL),
+      latest.path)
+    XCTAssertNil(
+      StagedAppUpdate.available(
+        for: app, vendor: .obsidian, version: targetVersion, support: directory,
+        running: { _ in running }))
+    XCTAssertEqual(
+      InstalledAppVersion.obsidianPayload(
+        for: app, applicationSupport: directory, runningSince: running.launched)?.0, "1.14.4")
+    XCTAssertNil(ObsidianRuntime.loaded(since: Date(), directory: updates, app: app.fileURL))
     let link = updates.appending(component: "external.asar")
     try FileManager.default.createSymbolicLink(
       at: link,

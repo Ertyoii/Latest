@@ -12,6 +12,17 @@ enum InstalledAppVersion {
   ) -> App.Bundle {
     let payload: (String, URL)?
     switch bundle.bundleIdentifier {
+    case "us.zoom.xos", "com.amazon.SendToKindle":
+      guard let build = bundle.version.buildNumber,
+        VendorApplication.numericVersion(build, parts: 4) != nil
+      else { return bundle }
+      payload = (build, bundle.fileURL.appending(path: "Contents/Info.plist"))
+    case "com.express.vpn":
+      let file = bundle.fileURL.appending(path: "Contents/Resources/version.txt")
+      guard let data = BoundedFile.read(file, maximumSize: 4096),
+        let number = expressVersion(data, display: bundle.version.versionNumber)
+      else { return bundle }
+      payload = (number, file)
     case discordIdentifier:
       let config = bundle.fileURL.appending(path: "Contents/Resources/launcher.conf")
       guard FileSystemItemSignature(url: config)?.isRegularFile == true else { return bundle }
@@ -21,8 +32,13 @@ enum InstalledAppVersion {
     case "md.obsidian":
       // Looking up the user's home directory for every other app can cost
       // more than checking its entire cached file signature.
+      let process = VendorProcess.current(.obsidian)
+      let runningSince =
+        process?.url.path == bundle.fileURL.standardizedFileURL.path
+        ? process?.launched : nil
       payload = obsidianPayload(
-        for: bundle, applicationSupport: applicationSupport ?? URL.applicationSupportDirectory)
+        for: bundle, applicationSupport: applicationSupport ?? URL.applicationSupportDirectory,
+        runningSince: runningSince)
     case "com.zed-industries.delta":
       let executable = bundle.fileURL.appendingPathComponent(
         "Contents/MacOS/delta-app", isDirectory: false)
@@ -38,6 +54,15 @@ enum InstalledAppVersion {
       version: Version(versionNumber: number, buildNumber: nil), name: bundle.name,
       bundleIdentifier: bundle.bundleIdentifier, fileURL: bundle.fileURL, source: bundle.source,
       modificationDate: max(bundle.modificationDate, date))
+  }
+
+  static func expressVersion(_ data: Data, display: String?) -> String? {
+    guard let display, VendorApplication.numericVersion(display) != nil,
+      let line = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).first,
+      line.hasPrefix(display + "+")
+    else { return nil }
+    let number = line.replacingOccurrences(of: "+", with: ".")
+    return VendorApplication.numericVersion(number, parts: 4) == nil ? nil : number
   }
 
   /// Discord's launcher and host share an identifier. Prefer the running host.
@@ -71,10 +96,13 @@ enum InstalledAppVersion {
     return bundle.version.comparisonForUpdate(to: host) == .older ? selected : nil
   }
 
-  private static func obsidianPayload(for bundle: App.Bundle, applicationSupport: URL)
+  static func obsidianPayload(for bundle: App.Bundle, applicationSupport: URL, runningSince: Date?)
     -> (String, URL)?
   {
     let directory = applicationSupport.appendingPathComponent("obsidian", isDirectory: true)
+    let loaded = runningSince.flatMap {
+      ObsidianRuntime.loaded(since: $0, directory: directory, app: bundle.fileURL)
+    }
     let updates =
       (try? FileManager.default.contentsOfDirectory(
         at: directory, includingPropertiesForKeys: [.isRegularFileKey])) ?? []
@@ -86,6 +114,21 @@ enum InstalledAppVersion {
     {
       let number = String(url.deletingPathExtension().lastPathComponent.dropFirst(9))
       guard isVersion(number) else { continue }
+      if let loaded {
+        // Directory enumeration can canonicalize /var to /private/var. The
+        // log parser has already required this exact application-support folder.
+        guard loaded == directory.appendingPathComponent(url.lastPathComponent).path else {
+          continue
+        }
+      } else if let runningSince {
+        guard
+          let metadata = try? url.resourceValues(forKeys: [
+            .creationDateKey, .contentModificationDateKey,
+          ]),
+          let created = metadata.creationDate, let modified = metadata.contentModificationDate,
+          max(created, modified) <= runningSince
+        else { continue }
+      }
       let candidate = Version(versionNumber: number, buildNumber: nil)
       guard
         (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
@@ -271,5 +314,42 @@ extension Data {
       }
       return nil
     }
+  }
+}
+
+/// Obsidian can download an ASAR hours before activating it. Only inspect
+/// bounded launch markers from this session, never vault files or credentials.
+enum ObsidianRuntime {
+  static func loaded(since launch: Date, directory: URL, app: URL) -> String? {
+    guard let file = BoundedFile(directory.appending(path: "obsidian.log")) else { return nil }
+    let count = min(128 * 1024, file.size)
+    guard let data = file.read(at: file.size - count, count: count) else { return nil }
+    let prefix = directory.appending(path: "obsidian-").path
+    let main = app.appending(path: "Contents/Resources/obsidian.asar").path
+    for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).reversed()
+    {
+      let updated = " Loaded updated app "
+      let original = " Loaded main app package "
+      let message = line.dropFirst(19)
+      let path: String
+      if message.hasPrefix(updated + prefix), message.hasSuffix(".asar") {
+        path = String(message.dropFirst(updated.count))
+        let number = String(path.dropFirst(prefix.count).dropLast(5))
+        guard VendorApplication.numericVersion(number) != nil else { continue }
+      } else if message == original + main {
+        path = main
+      } else {
+        continue
+      }
+      let formatter = DateFormatter()
+      formatter.locale = Locale(identifier: "en_US_POSIX")
+      formatter.timeZone = TimeZone(secondsFromGMT: 0)
+      formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+      guard let date = formatter.date(from: String(line.prefix(19))),
+        date >= launch.addingTimeInterval(-1), date <= Date().addingTimeInterval(1)
+      else { return nil }
+      return path
+    }
+    return nil
   }
 }

@@ -66,6 +66,24 @@ enum UpdateActionPresentation: Equatable {
         cancellable: cancellable
       )
     case .installing:
+      if app.source == .guidedInstaller {
+        return .waiting(
+          NSLocalizedString(
+            "FinishInstallerStatus", value: "Continue in the installer…",
+            comment: "User completes a vendor installation"))
+      }
+      if app.source == .launch {
+        return .waiting(
+          NSLocalizedString(
+            "LaunchingUpdateStatus", value: "Opening and checking version…",
+            comment: "Confirm a staged update"))
+      }
+      if app.source == .restart {
+        return .waiting(
+          NSLocalizedString(
+            "RestartingUpdateStatus", value: "Restarting and checking version…",
+            comment: "Confirm a staged update"))
+      }
       return .waiting(
         NSLocalizedString(
           "InstallingUpdateStatus",
@@ -77,6 +95,9 @@ enum UpdateActionPresentation: Equatable {
       guard app.updateAvailable else { return .open }
       guard app.source == .appStore, app.version == failure.installedVersion else { return .update }
       return .appStoreFailed(reason: failure.explanation, pageURL: failure.pageURL)
+    case .error(let failure as VendorUpdateFailure):
+      guard failure.matches(app) else { return app.updateAvailable ? .update : .open }
+      return .failed(failure.localizedDescription)
     case .error(let error):
       return .failed(error.localizedDescription)
     case .cancelling:

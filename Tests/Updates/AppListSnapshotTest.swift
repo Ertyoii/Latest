@@ -12,6 +12,37 @@ import XCTest
 
 @MainActor
 final class AppListSnapshotTest: XCTestCase {
+  func testCompanionGroupsPreserveSearchVersionsAndOrphans() throws {
+    let settings = try isolatedAppListSettings(for: self)
+    settings.includeUnsupportedApps = true
+    func app(_ id: String, _ path: String, _ number: String) -> App {
+      let url = URL(fileURLWithPath: "/Applications/" + path, isDirectory: true)
+      let bundle = App.Bundle(
+        version: Version(versionNumber: number, buildNumber: nil),
+        name: url.deletingPathExtension().lastPathComponent, bundleIdentifier: id,
+        fileURL: url, source: .none, modificationDate: .distantPast)
+      return App(bundle: bundle, update: nil, isIgnored: false)
+    }
+    let amazon = app("com.amazon.SendToKindle", "Send to Kindle/Send to Kindle.app", "1.1.1.259")
+    let usb = app("com.amazon.UsbFileManager", "Send to Kindle/USB File Manager.app", "1.1.1.258")
+    let remover = app(
+      "com.amazon.SendToKindleUninstaller", "Send to Kindle/Uninstall Send to Kindle.app", "1.1")
+    let other = app("com.amazon.UsbFileManager", "Elsewhere/USB File Manager.app", "1.0")
+    let logi = app("com.logi.optionsplus", "logioptionsplus.app", "3.0.1")
+    let service = app("com.logi.pluginservice", "Utilities/LogiPluginService.app", "6.4.3.3655")
+    let snapshot = AppListSnapshot(
+      withApps: [usb, logi, service, remover, amazon, other], filterQuery: nil, settings: settings)
+    XCTAssertEqual(Set(snapshot.sections.flatMap(\.apps)), [amazon, logi, other])
+    XCTAssertEqual(Set(snapshot.components(of: amazon)), [usb, remover])
+    XCTAssertEqual(snapshot.components(of: logi).first?.version.versionNumber, "6.4.3.3655")
+    XCTAssertTrue(snapshot.parent(of: usb) === amazon)
+    XCTAssertNil(snapshot.parent(of: other))
+    XCTAssertEqual(snapshot.refiltered(with: "pluginservice").sections.flatMap(\.apps), [logi])
+    XCTAssertEqual(Set(snapshot.refiltered(with: "usb").sections.flatMap(\.apps)), [amazon, other])
+    let orphan = AppListSnapshot(withApps: [usb, service], filterQuery: nil, settings: settings)
+    XCTAssertEqual(Set(orphan.sections.flatMap(\.apps)), [usb, service])
+  }
+
   func testUnknownPersistedSortOrderFallsBackToDate() throws {
     let suite = "AppListSnapshotTest.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -72,6 +72,10 @@ final class UpdateActionViewModel: ObservableObject {
 
   func openAppStore(_ url: URL) { workspace.open(url) }
 
+  func openVendorPage() {
+    if let url = app.vendorUpdatePage { workspace.open(url) }
+  }
+
   func retry() {
     updating.update(app)
   }
@@ -91,6 +95,12 @@ struct UpdateActionView: View {
     ) { _ in
       Button(NSLocalizedString("RetryAction", comment: "Retry update"), action: viewModel.retry)
         .keyboardShortcut(.defaultAction)
+      if viewModel.app.vendorUpdatePage != nil {
+        Button(
+          NSLocalizedString(
+            "VendorUpdatePage", value: "Open Vendor Website", comment: "Manual update recovery"),
+          action: viewModel.openVendorPage)
+      }
       Button(role: .cancel) {}
     } message: { description in
       Text(verbatim: description)
@@ -133,7 +143,7 @@ struct UpdateActionSurface: View {
           .fixedSize().help(reason).accessibilityHint(reason)
       }
       UpdateActionControl(
-        appName: app.name,
+        app: app,
         presentation: presentation,
         performAction: performAction
       )
@@ -149,7 +159,14 @@ struct UpdateActionSurface: View {
           .fixedSize()
           .accessibilityLabel("Open \(app.name) in the App Store")
           .accessibilityIdentifier("update.app-store-fallback")
-      } else if app.updateAvailable,
+      } else if case .update = presentation,
+        app.source == .restart || app.source == .launch || app.opensExternalUpdater
+      {
+        Text(actionDetail)
+          .font(.system(size: 9))
+          .lineLimit(1)
+          .fixedSize(horizontal: true, vertical: false)
+      } else if app.updateAvailable, !app.opensExternalUpdater,
         let externalUpdaterName = app.externalUpdaterName
       {
         Text(
@@ -167,6 +184,16 @@ struct UpdateActionSurface: View {
       }
     }
     .frame(width: VisualMetrics.detailUpdateButtonWidth, height: VisualMetrics.detailIconSize)
+  }
+
+  private var actionDetail: String {
+    if let label = app.externalUpdaterName {
+      if label != app.name { return label }
+      return NSLocalizedString(
+        "ManualUpdateLabel", value: "Manual update", comment: "Finish in the opened app")
+    }
+    return NSLocalizedString(
+      "ToUpdateLabel", value: "to update", comment: "Subtitle under Open or Restart")
   }
 }
 
@@ -195,17 +222,31 @@ enum UpdateActionVisualStyle {
 }
 
 private struct UpdateActionControl: View {
-  let appName: String
+  let app: App
+  private var appName: String { app.name }
   let presentation: UpdateActionPresentation
   let performAction: () -> Void
+
+  private var updateTitle: String {
+    if app.source == .restart {
+      return NSLocalizedString(
+        "RestartAction", value: "Restart", comment: "Restart the app to activate an update")
+    }
+    if app.opensExternalUpdater || app.source == .launch {
+      return NSLocalizedString("OpenAction", comment: "Action to open an app")
+    }
+    return NSLocalizedString("UpdateAction", comment: "Action to update an app")
+  }
 
   @ViewBuilder
   var body: some View {
     switch presentation {
     case .update:
       UpdateActionCapsule(
-        content: .title(NSLocalizedString("UpdateAction", comment: "Action to update an app")),
-        accessibilityLabel: "Update \(appName)",
+        content: .title(updateTitle),
+        accessibilityLabel: app.source == .restart || app.source == .launch
+          || app.opensExternalUpdater
+          ? UpdateActionTitle.text(for: app) : "Update \(appName)",
         performAction: performAction
       )
     case .open:

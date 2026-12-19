@@ -106,6 +106,7 @@ extension App.Source.SupportState {
       switch self {
       case .full: NSImage.statusAvailableName
       case .limited: NSImage.statusPartiallyAvailableName
+      case .local: NSImage.statusNoneName
       case .none: NSImage.statusUnavailableName
       }
 
@@ -114,6 +115,9 @@ extension App.Source.SupportState {
 
   var label: String {
     switch self {
+    case .local:
+      NSLocalizedString(
+        "LocalBuildLabel", value: "Local build", comment: "Unpublished development build")
     case .full:
       NSLocalizedString("SupportedLabel", comment: "A label for apps fully supported by Latest.")
     case .limited:
@@ -126,6 +130,8 @@ extension App.Source.SupportState {
 
   var compactLabel: String {
     switch self {
+    case .local:
+      label
     case .full:
       NSLocalizedString(
         "SupportedCompactLabel", comment: "A compact label for fully supported apps.")
@@ -142,6 +148,20 @@ extension App.Source.SupportState {
 @MainActor
 enum UpdateActionTitle {
   static func text(for app: App?) -> String {
+    if app?.source == .launch {
+      return NSLocalizedString(
+        "LaunchUpdateAction", value: "Open to Update",
+        comment: "Open the launcher and verify the update")
+    }
+    if app?.source == .restart {
+      return NSLocalizedString(
+        "RestartUpdateAction", value: "Restart to Update", comment: "Apply a staged update")
+    }
+    if let app, app.opensExternalUpdater, let label = app.externalUpdaterName {
+      return String.localizedStringWithFormat(
+        NSLocalizedString(
+          "OpenUpdaterAction", value: "Open %@", comment: "Open the vendor app or website"), label)
+    }
     if let externalUpdater = app?.externalUpdaterName {
       return String(
         format: NSLocalizedString(
@@ -154,5 +174,12 @@ enum UpdateActionTitle {
     }
 
     return NSLocalizedString("UpdateAction", comment: "Action to update a given app.")
+  }
+}
+
+extension App {
+  var opensExternalUpdater: Bool {
+    (source == .vendor || source == .homebrew || source == .guidedInstaller)
+      && externalUpdaterName != nil
   }
 }

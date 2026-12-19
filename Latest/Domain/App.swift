@@ -103,7 +103,7 @@ extension App {
 
   /// Whether the app can be updated within Latest.
   var supported: Bool {
-    self.source != .none
+    source != .none && source != .localBuild
   }
 
   /// The date of the app when it was last updated.
@@ -130,6 +130,11 @@ extension App {
   /// Whether the update is performed using a built in updater.
   var usesBuiltInUpdater: Bool {
     self.update?.usesBuiltInUpdater ?? false
+  }
+
+  var allowsBulkUpdate: Bool {
+    if case .individual = updateAction { return false }
+    return usesBuiltInUpdater
   }
 
   /// The name of the external updater used to update this app.

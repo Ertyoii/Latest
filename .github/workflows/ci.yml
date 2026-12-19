@@ -14,7 +14,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  checks:
+    name: Script tests and SwiftLint
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test scripts and Xcode project configuration
+        run: |
+          command -v rg >/dev/null || brew install ripgrep
+          /usr/bin/python3 -m unittest discover -s script/tests
+      - name: Check Swift sources
+        run: ./script/lint.sh
+
+  full:
+    name: Full macOS 27 suite
+    if: github.event_name == 'workflow_dispatch'
     runs-on: xcode-27
     timeout-minutes: 30
 
@@ -24,6 +41,7 @@ jobs:
         with:
           # The app's build-number phase counts commits in Git history.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Prepare tools
         run: |
@@ -38,12 +56,6 @@ jobs:
           path: build/DerivedData/SourcePackages
           key: packages-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('Latest.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
-      - name: Cache pinned SwiftLint
-        uses: actions/cache@v6
-        with:
-          path: build/tools
-          key: swiftlint-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('script/lint.sh') }}
-
       - name: Resolve pinned dependencies
         run: |
           xcodebuild -resolvePackageDependencies \
@@ -52,10 +64,8 @@ jobs:
             -onlyUsePackageVersionsFromResolvedFile
           git diff --exit-code -- Latest.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
-      - name: Check formatting and correctness lint
-        run: |
-          ./script/format.sh --check
-          ./script/lint.sh
+      - name: Check formatting
+        run: ./script/format.sh --check
 
       - name: Analyze declarations (advisory findings)
         run: ./script/lint.sh --analyze

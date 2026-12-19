@@ -4,10 +4,11 @@ import Foundation
 import Security
 import Synchronization
 
-/// Installs an App Store package without shell interpolation. The client is
-/// authenticated by the listener; PackageKit validates the signed package.
+/// The listener authenticates the client. App Store receipts and vendor
+/// packages use distinct validation and installation paths.
 final class UpdateInstaller: NSObject, UpdateInstallerProtocol {
   private static let installations = Mutex(0)
+  private static let vendorInstallations = Mutex(Set<VendorPackage>())
 
   func checkAvailability(reply: @escaping (Data?, Bool, Error?) -> Void) {
     do {
@@ -95,6 +96,56 @@ final class UpdateInstaller: NSObject, UpdateInstallerProtocol {
         ], ofItemAtPath: destination.path)
       reply(installedURL, nil)
     } catch { reply(nil, error) }
+  }
+
+  func installVendorPackage(
+    _ source: FileHandle, product: String, from original: String, to version: String, digest: Data,
+    reply: @escaping (URL?, Error?) -> Void
+  ) {
+    defer { try? source.close() }
+    guard geteuid() == 0, let vendor = VendorPackage(rawValue: product), digest.count == 32,
+      vendor.isUpgrade(from: original, to: version),
+      Self.vendorInstallations.withLock({ $0.insert(vendor).inserted })
+    else {
+      reply(nil, failure("This package is not eligible for installation."))
+      return
+    }
+    Self.installations.withLock { $0 += 1 }
+    defer {
+      Self.installations.withLock { $0 -= 1 }
+      _ = Self.vendorInstallations.withLock { $0.remove(vendor) }
+    }
+    do {
+      let manager = FileManager.default
+      let staging = URL(filePath: "/private/tmp").appending(
+        path: "LatestVendor-" + UUID().uuidString)
+      try manager.createDirectory(
+        at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      defer { try? manager.removeItem(at: staging) }
+      let package = staging.appending(path: "vendor.pkg")
+      guard
+        manager.createFile(
+          atPath: package.path, contents: nil, attributes: [.posixPermissions: 0o600])
+      else { throw VendorPackageError.product }
+      do {
+        let output = try FileHandle(forWritingTo: package)
+        defer { try? output.close() }
+        guard try VendorPackage.digest(source, copyingTo: output) == digest else {
+          throw VendorPackageError.signature
+        }
+      }
+      try vendor.verifyPackage(at: package, expected: version, workingDirectory: staging)
+      try vendor.applyUpgrade(
+        from: original, to: version,
+        readSignedVersion: { vendor.installedVersion(verifySignature: true) }
+      ) {
+        _ = try performCommand(
+          "/usr/sbin/installer", arguments: ["-pkg", package.path, "-target", "/"])
+      }
+      reply(vendor.appURL, nil)
+    } catch {
+      reply(nil, failure(error.localizedDescription))
+    }
   }
 
   private func performCommand(_ executable: String, arguments: [String]) throws -> String {

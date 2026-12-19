@@ -51,7 +51,7 @@ class AppLibrary: @unchecked Sendable {
   private let cache: AppInventoryCache?
   private let previewHandler: UpdateHandler
   private let bundleCollector: @Sendable (URL) -> [App.Bundle]
-  private var discordLaunch: AnyCancellable?
+  private var vendorLaunches = [AnyCancellable]()
 
   /// Initializes the library with the given handler for updates.
   typealias DirectoryStoreFactory =
@@ -72,12 +72,14 @@ class AppLibrary: @unchecked Sendable {
     self.bundleCollector = bundleCollector
     self.directoryStoreFactory = directoryStoreFactory
     self.updateHandler = handler
-    let discord = InstalledAppVersion.discordIdentifier
-    discordLaunch = ApplicationLocations.observeLaunch(of: discord) { [weak self] in
-      self?.stateQueue.async { [weak self] in
-        guard let self else { return }
-        for directory in self.directories.values {
-          directory.refreshApplications(withIdentifier: discord)
+    vendorLaunches = [InstalledAppVersion.discordIdentifier, "md.obsidian"].map { identifier in
+      ApplicationLocations.observeLaunch(of: identifier) { [weak self] in
+        self?.stateQueue.asyncAfter(deadline: .now() + (identifier == "md.obsidian" ? 2 : 0)) {
+          [weak self] in
+          guard let self else { return }
+          for directory in self.directories.values {
+            directory.refreshApplications(withIdentifier: identifier)
+          }
         }
       }
     }

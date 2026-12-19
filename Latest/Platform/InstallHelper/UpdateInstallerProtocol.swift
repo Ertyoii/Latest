@@ -22,6 +22,12 @@ import Security
   func performInstallation(
     ofPackage package: FileHandle, appURL: URL, receiptData: Data,
     reply: @escaping (URL?, Error?) -> Void)
+
+  /// No target paths, commands, options or App Store receipts cross this boundary.
+  // swiftlint:disable:next unused_declaration
+  func installVendorPackage(
+    _ package: FileHandle, product: String, from original: String, to version: String, digest: Data,
+    reply: @escaping (URL?, Error?) -> Void)
 }
 
 enum UpdateInstallerIdentity {

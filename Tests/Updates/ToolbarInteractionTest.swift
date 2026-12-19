@@ -19,7 +19,7 @@ final class ToolbarInteractionTest: XCTestCase {
       let window = try await makeLatestTestWindow(
         environment: environment, dark: dark, testCase: self)
       defer { window.close() }
-      let web = try XCTUnwrap(window.contentView?.descendant(of: WKWebView.self))
+      let web = try await waitForReleaseNotesWebView(in: window)
       try await waitForWebPaint(web)
       var captures: [String: NSBitmapImageRep] = [:]
       for state in ["idle", "scanning", "zero", "quarter", "three-quarters", "finished"] {

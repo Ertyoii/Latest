@@ -25,7 +25,7 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
 
   private var operationsByIdentifier = [App.Bundle.Identifier: UpdateOperation]()
 
-  private var appStoreFailures = [App.Bundle.Identifier: AppStoreUpdateFailure]()
+  private var failures = [App.Bundle.Identifier: any RecoverableUpdateFailure]()
 
   // MARK: - Public Methods
 
@@ -50,9 +50,9 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
     operationIndexLock.withLock {
       if let operation = operationsByIdentifier[identifier] {
         if let progress = operation.activeProgress { return progress }
-        if let failure = operation.error as? AppStoreUpdateFailure { return .error(failure) }
+        if let failure = operation.error as? any RecoverableUpdateFailure { return .error(failure) }
       }
-      return appStoreFailures[identifier].map { .error($0) } ?? .none
+      return failures[identifier].map { .error($0) } ?? .none
     }
   }
 
@@ -204,7 +204,7 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
       }
 
       guard operation.prepareToEnqueue() else { return false }
-      appStoreFailures[operation.appIdentifier] = nil
+      failures[operation.appIdentifier] = nil
       operationsByIdentifier[operation.appIdentifier] = operation
       return true
     }
@@ -216,7 +216,7 @@ class UpdateQueue: OperationQueue, @unchecked Sendable {
         return
       }
 
-      appStoreFailures[operation.appIdentifier] = operation.error as? AppStoreUpdateFailure
+      failures[operation.appIdentifier] = operation.error as? any RecoverableUpdateFailure
       operationsByIdentifier[operation.appIdentifier] = nil
     }
   }

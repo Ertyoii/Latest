@@ -12,7 +12,8 @@ final class UpdateInstallHelperAlert {
   var isPresented = false
   private(set) var isChecking = false
   private var error = InstallHelperError.installHelperNotRegistered
-  @ObservationIgnored private var updates: [(url: URL, start: () -> Void)] = []
+  @ObservationIgnored private var updates: [(url: URL, vendor: Bool, start: () -> Void)] = []
+  private var hasVendor = false
   @ObservationIgnored private var checkTask: Task<Void, Never>?
   private let helper: any InstallHelperServicing
   private let workspace: any ApplicationWorkspace
@@ -25,9 +26,12 @@ final class UpdateInstallHelperAlert {
     self.workspace = workspace
   }
 
-  func prepare(fallbackURL: URL, error: InstallHelperError, update: @escaping () -> Void) {
+  func prepare(
+    fallbackURL: URL, error: InstallHelperError, vendor: Bool = false, update: @escaping () -> Void
+  ) {
     let isFirst = updates.isEmpty
-    updates.append((fallbackURL, update))
+    updates.append((fallbackURL, vendor, update))
+    hasVendor = hasVendor || vendor
     guard isFirst else { return }
     self.error = error
     isPresented = true
@@ -35,15 +39,28 @@ final class UpdateInstallHelperAlert {
 
   var title: String {
     switch error {
-    case .installHelperNotRegistered, .installHelperRequiresApproval: "Allow App Store updates"
-    case .unavailable: "Continue in the App Store"
+    case .installHelperNotRegistered, .installHelperRequiresApproval:
+      hasVendor
+        ? NSLocalizedString(
+          "AllowVendorUpdates", value: "Allow updates on this Mac", comment: "Vendor update")
+        : "Allow App Store updates"
+    case .unavailable:
+      hasVendor
+        ? NSLocalizedString(
+          "VendorFallbackTitle", value: "Continue on the download page", comment: "Vendor update")
+        : "Continue in the App Store"
     }
   }
 
   var message: String {
     switch error {
     case .installHelperNotRegistered:
-      "Give Latest permission to install App Store updates on this Mac."
+      hasVendor
+        ? NSLocalizedString(
+          "VendorPermission",
+          value: "Give Latest permission to install the selected signed updates on this Mac.",
+          comment: "Vendor update")
+        : "Give Latest permission to install App Store updates on this Mac."
     case .installHelperRequiresApproval:
       "Turn on Latest under Login Items & Extensions in System Settings. Your update will continue when you return."
     case .unavailable(let reason): reason
@@ -54,7 +71,11 @@ final class UpdateInstallHelperAlert {
     switch error {
     case .installHelperNotRegistered: "Continue"
     case .installHelperRequiresApproval: "Open Settings"
-    case .unavailable: "Open App Store"
+    case .unavailable:
+      hasVendor
+        ? NSLocalizedString(
+          "VendorFallbackButton", value: "Open Update Pages", comment: "Vendor update")
+        : "Open App Store"
     }
   }
 
@@ -63,9 +84,13 @@ final class UpdateInstallHelperAlert {
     case .installHelperNotRegistered, .installHelperRequiresApproval:
       check(register: true)
     case .unavailable:
-      let url = updates.count > 1 ? AppStoreUpdateSettings.updatesPage : updates.first?.url
+      let store = updates.filter { !$0.vendor }
+      var pages = Set(updates.filter(\.vendor).map(\.url))
+      if let url = store.count > 1 ? AppStoreUpdateSettings.updatesPage : store.first?.url {
+        pages.insert(url)
+      }
       cancel()
-      if let url { workspace.open(url) }
+      for page in pages { workspace.open(page) }
     }
   }
 
@@ -98,6 +123,7 @@ final class UpdateInstallHelperAlert {
     checkTask?.cancel()
     checkTask = nil
     updates.removeAll()
+    hasVendor = false
     isChecking = false
     isPresented = false
   }

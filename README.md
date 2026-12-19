@@ -6,7 +6,7 @@ A macOS utility that finds updates for App Store, Sparkle, and Homebrew applicat
 
 ## Development
 
-Use Xcode 27 or later and `ripgrep` on macOS 27 or later. Development and CI use `master`.
+Use Xcode 27 or later and `ripgrep` on macOS 27 or later. Pull requests and pushes to `master` run script tests, Xcode project configuration checks and SwiftLint on `macos-latest`. To also check formatting, analyze declarations and run the full app suite, select **Actions → macOS CI → Run workflow**. The full job requires an available `xcode-27` runner.
 
 ```sh
 brew install ripgrep
@@ -28,7 +28,7 @@ Use **Tests (Background)** in Codex to keep working on your Mac while checks run
 | `./script/test.sh --integration` | Hosted services, storage, offscreen SwiftUI and WebKit | No foreground activation |
 | `./script/test.sh --background` | Unit and integration tests | No foreground activation |
 | `./script/test.sh --ui` | Production windows, input and visual checks | Can take keyboard focus |
-| `./script/test.sh --all` | All three plans in sequence, as in CI | Includes foreground tests |
+| `./script/test.sh --all` | All three plans in sequence, as in the manual CI run | Includes foreground tests |
 
 Each invocation runs script regressions and architecture checks once. Add `--coverage` to collect coverage. Use one mode at a time. With `--all`, a focused class or method starts only its owning plan. Selecting the entire `Latest Tests` target includes UI tests.
 
@@ -70,9 +70,14 @@ The detail header updates immediately. Keyboard navigation waits for selection t
 
 - **Mac App Store.** Click Update to install in Latest. If macOS requires helper approval, Latest prompts once for the batch and continues when you return. Other updates can proceed. The detail header shows downloaded bytes and installation progress. A failed update offers Retry and the app’s Store page. Choose the App Store in General settings to send all Store updates there. Wrapped iOS apps always open there.
 - **Sparkle.** If an app declines to quit, save your work and click Retry. Cancellation is unavailable after Sparkle takes over installation.
-- **Standalone apps.** Latest can replace Docker Desktop, Telegram Desktop, Zed, Chrome, Bruno, 1Password and Delta. It fetches fresh metadata, verifies available checksums, signing identity, architecture and minimum OS, and keeps the original until replacement succeeds. Running apps require confirmation to quit and reopen. Homebrew downloads require the expected cask and bundle identifier.
-- **Discord.** The launcher in Applications can show an older version than the app you run. Latest checks the running copy and refreshes it when Discord launches. When Discord is closed, Latest uses a newer copy only if macOS lists one valid host in Discord’s Application Support folder. Discord handles installation through its own updater.
-- **Obsidian.** Latest reads the ASAR version and verifies public payload checksums and RSA signatures. Authenticated updates open Obsidian. Incompatible launchers open the official installer page.
+- **Standalone apps.** Latest can replace Docker Desktop, Telegram Desktop, Zed, Chrome, Bruno, 1Password, Delta, Blender, Notion and tldraw office. It checks the release, signing identity, architecture, minimum OS and available checksums, and keeps the original until replacement succeeds. Running apps require confirmation to quit and reopen.
+- **Blender, Notion and tldraw office.** Latest requires a matching cask, vendor download and SHA-256. A Homebrew receipt and link to the same installation let Latest delegate that cask to Homebrew. Blender LTS stays on its installed series. Portable Blender copies and Notion installations with forced update restrictions remain with the vendor.
+- **Discord and Obsidian.** A staged Discord release can be activated through the original launcher. Use Open when Discord is closed or Restart when it is running. Latest checks the signed host that actually opens. Obsidian handles authenticated downloads. Latest can restart it when a newer payload is ready and check which version loaded. Compatible public Obsidian releases still use checksum and RSA signature verification.
+- **Zoom, Garmin Express and Acrobat.** Eligible installations use a signed helper and an individually confirmed vendor package. Finish meetings, device syncs or document edits first. macOS may require approval. Package installers can change services and cannot be rolled back by Latest. Acrobat patching requires a registered unified DC installation on a supported channel.
+- **Guided updates.** For ExpressVPN, Logi Options+ and Samsung Magician, Latest verifies the official installer and opens its interface. Follow the prompts to finish. Samsung may require driver changes and a Mac restart. Latest checks the Mac application version and leaves device firmware alone. Send to Kindle opens Amazon’s Mac download page.
+- **Related components.** Search for USB File Manager, the Send to Kindle uninstaller or LogiPluginService to find the associated app. Expand Related components to see each version. You can open USB File Manager or reveal the other components in Finder. Latest Dev builds without an update feed are labeled as local builds.
+
+Update All skips individual confirmations, restart and launch actions, and vendor installer handoffs. A failed vendor update offers a retry and a link to the vendor’s website. See [vendor update checks](docs/VendorUpdates.md) for the read-only validation procedure.
 
 ## Release notes
 

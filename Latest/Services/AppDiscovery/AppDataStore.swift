@@ -11,11 +11,13 @@ struct AppListUpdate: Sendable {
 struct AvailableUpdateCounts: Equatable, Sendable {
   private(set) var total = 0
   private(set) var builtIn = 0
+  private(set) var bulk = 0
 
   init(_ apps: some Sequence<App>) {
     for app in apps where app.updateAvailable && !app.isIgnored {
       total += 1
       if app.usesBuiltInUpdater { builtIn += 1 }
+      if app.allowsBulkUpdate { bulk += 1 }
     }
   }
 }
@@ -98,7 +100,7 @@ final class AppDataStore: AppProviding, Sendable {
 
   var updateCounts: AvailableUpdateCounts { AvailableUpdateCounts(values) }
   var updatableApps: [App] {
-    values.filter { $0.updateAvailable && $0.usesBuiltInUpdater && !$0.isIgnored }
+    values.filter { $0.updateAvailable && $0.allowsBulkUpdate && !$0.isIgnored }
   }
 
   /// Discovery identity alone is insufficient: an existing path may have new metadata.

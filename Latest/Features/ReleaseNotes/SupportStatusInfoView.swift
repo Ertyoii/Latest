@@ -82,7 +82,14 @@ struct SupportStatusInfoView: View {
       }
       .frame(width: 300)
 
-      if showsReportIssue {
+      if app.source == .localBuild {
+        Link(
+          NSLocalizedString(
+            "ViewForkReleases", value: "View Releases", comment: "Local build release history"),
+          destination: URL(string: "https://github.com/Ertyoii/Latest/releases")!
+        )
+        .controlSize(.small)
+      } else if showsReportIssue {
         Link(destination: Self.issueURL) {
           Text(
             NSLocalizedString(
@@ -100,7 +107,8 @@ struct SupportStatusInfoView: View {
     .padding(.leading, 5)
     .padding(.trailing, 15)
     .padding(.bottom, 15)
-    .frame(width: 325, height: contentHeight, alignment: .top)
+    .frame(width: 325, alignment: .top)
+    .frame(minHeight: contentHeight, alignment: .top)
     .accessibilityElement(children: .contain)
   }
 
@@ -113,7 +121,87 @@ struct SupportStatusInfoView: View {
   }
 
   private var supportDescription: String {
-    switch app.source.supportState {
+    switch app.source {
+    case .guidedInstaller:
+      if app.bundleIdentifier == "com.samsung.magician.8.0" {
+        return NSLocalizedString(
+          "GuidedMagicianSupport",
+          value:
+            "Latest verifies Samsung’s Mac package and opens it in Installer. Review any driver changes and restart prompts there. Drive firmware is managed separately.",
+          comment: "Interactive Mac software installer")
+      }
+      return NSLocalizedString(
+        "GuidedSupportDescription",
+        value:
+          "Latest can download and verify the official installer. Follow the vendor’s instructions to finish. Latest then checks the installed version.",
+        comment: "Guided installation")
+    case .launch:
+      return NSLocalizedString(
+        "LaunchSupportDescription",
+        value:
+          "The app is closed and a signed update is ready. Latest can open the original launcher and confirm which version starts.",
+        comment: "Activate a staged update")
+    case .restart:
+      return NSLocalizedString(
+        "RestartSupportDescription",
+        value:
+          "The app has downloaded an update. Latest can restart it and check which version opened. Update All skips this step.",
+        comment: "Staged update support")
+    case .vendorPackage:
+      return NSLocalizedString(
+        "PackageSupportDescription",
+        value:
+          "Latest can install the vendor’s signed package with your approval. Start this update separately from Update All.",
+        comment: "Package support")
+    case .managedCask:
+      return NSLocalizedString(
+        "ManagedCaskDescription",
+        value:
+          "Homebrew manages this copy. Latest can ask Homebrew to upgrade it and verify the installed version.",
+        comment: "Managed cask support")
+    case .homebrew, .vendor:
+      switch app.bundleIdentifier {
+      case "com.hnc.Discord":
+        return NSLocalizedString(
+          "DiscordSupport",
+          value:
+            "Discord downloads its own updates. After it prepares a signed copy, refresh Latest to open or restart Discord and check the new version.",
+          comment: "Discord has not staged an eligible update")
+      case "md.obsidian":
+        return NSLocalizedString(
+          "ObsidianSupport",
+          value:
+            "Download early access releases in Obsidian, then refresh Latest. If the desktop installer is too old, use the official installer.",
+          comment: "Obsidian handles authenticated downloads")
+      case "com.adobe.Acrobat.Pro":
+        return NSLocalizedString(
+          "AcrobatSupport",
+          value:
+            "Latest checks the registered Adobe channel. To update this copy, open Acrobat and choose Help → Check for Updates.",
+          comment: "Use Acrobat’s own updater")
+      case "com.samsung.magician.8.0":
+        return NSLocalizedString(
+          "MagicianSupport",
+          value:
+            "Latest checks the Mac app version in Homebrew. Use Samsung Magician to update the app. Drive firmware is managed separately.",
+          comment: "Application updates only")
+      case "com.amazon.SendToKindle":
+        return NSLocalizedString(
+          "KindleSupport",
+          value:
+            "Amazon distributes Send to Kindle and USB File Manager together. Get the Mac installer from Amazon to update the suite.",
+          comment: "Amazon suite installer")
+      default: break
+      }
+    default: break
+    }
+    return switch app.source.supportState {
+    case .local:
+      NSLocalizedString(
+        "LocalBuildDescription",
+        value:
+          "This development build has no configured update feed. Check releases from this fork or build it locally.",
+        comment: "Local development build")
     case .none:
       NSLocalizedString("NoSupportDescription", comment: "Description for apps without support")
     case .limited:

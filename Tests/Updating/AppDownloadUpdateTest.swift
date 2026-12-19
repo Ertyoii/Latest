@@ -451,6 +451,9 @@ final class AppDownloadUpdateTest: XCTestCase {
     for commit in [false, true] {
       let ready = expectation(description: "Operation reached requested phase")
       let done = expectation(description: "Operation finished")
+      // OperationQueue can run the completion block as soon as isFinished changes,
+      // before the provider posts its success notification.
+      let success = commit ? expectation(description: "Committed replacement announced") : nil
       let gate = AsyncStream<Void>.makeStream()
       let notices = Mutex(0)
       let operation = FixtureDownloadOperation { operation in
@@ -462,7 +465,10 @@ final class AppDownloadUpdateTest: XCTestCase {
       operation.completionBlock = { done.fulfill() }
       let observer = NotificationCenter.default.addObserver(
         forName: .latestUpdateOperationDidFinish, object: operation, queue: nil
-      ) { _ in notices.withLock { $0 += 1 } }
+      ) { _ in
+        notices.withLock { $0 += 1 }
+        success?.fulfill()
+      }
       defer { NotificationCenter.default.removeObserver(observer) }
       let queue = UpdateQueue()
       queue.addOperation(operation)
@@ -470,7 +476,7 @@ final class AppDownloadUpdateTest: XCTestCase {
       operation.cancel()
       gate.continuation.yield(())
       gate.continuation.finish()
-      await fulfillment(of: [done], timeout: 2)
+      await fulfillment(of: [done, success].compactMap { $0 }, timeout: 2)
       XCTAssertNil(operation.error)
       XCTAssertEqual(operation.isCancelled, !commit)
       XCTAssertEqual(notices.withLock { $0 }, commit ? 1 : 0)
