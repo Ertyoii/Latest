@@ -14,18 +14,19 @@ enum AcrobatUpdate {
       let ProductRoot: String
       let VersionFileURL: Feed
     }
-    guard bundle.bundleIdentifier == "com.adobe.Acrobat.Pro",
+    guard bundle.bundleIdentifier == VendorApplication.acrobat.rawValue,
       Bundle.infoDictionary(forAppAt: bundle.fileURL)?["TrackName"] as? String == "DC",
       let data = BoundedFile.read(registration, maximumSize: 128 * 1024),
       let product = try? PropertyListDecoder().decode(Product.self, from: data),
       product.ProductRoot == bundle.fileURL.standardizedFileURL.path,
       product.VersionFileURL.httpsURLBase == AcrobatPatch.base
     else { return nil }
-    for variant in ["acrobatSCA", "acrobat"] {
-      let path = "arm-manifests/mac/AcrobatDC/\(variant)/current_version.txt"
-      if product.VersionFileURL.URL == path { return URL(string: "\(AcrobatPatch.base)/\(path)") }
-    }
-    return nil
+    let path = product.VersionFileURL.URL
+    guard
+      path == AcrobatPatch.feedPath
+        || path == "arm-manifests/mac/AcrobatDC/acrobat/current_version.txt"
+    else { return nil }
+    return URL(string: "\(AcrobatPatch.base)/\(path)")
   }
 
   static func update(for bundle: App.Bundle, data: Data) throws -> App.Update {
@@ -34,20 +35,14 @@ enum AcrobatUpdate {
     guard VendorApplication.numericVersion(number) != nil else {
       throw AppDownloadError.invalidMetadata
     }
-    let releaseNotes = URL(
-      string: "https://www.adobe.com/devnet-docs/acrobatetk/tools/ReleaseNotesDC/")!
+    let version = Version(versionNumber: number, buildNumber: nil)
     let patch = VendorPackage.acrobat
     let eligible = AcrobatPatch.versionFields(number) != nil && patch.canInstall(bundle)
-    let action: App.Update.Action =
-      eligible
-      ? patch.action(version: number)
-      : .external(label: bundle.name) { app in
-        Task { @MainActor in MacApplicationWorkspace.shared.openApplication(at: app.fileURL) }
-      }
     return App.Update(
-      app: bundle, remoteVersion: Version(versionNumber: number, buildNumber: nil),
+      app: bundle, remoteVersion: version,
       minimumOSVersion: nil, source: eligible ? .vendorPackage : .vendor, date: nil,
-      releaseNotes: .url(url: releaseNotes), updateAction: action)
+      releaseNotes: ReleaseNotesSourceCatalog.releaseNotes(for: bundle, remoteVersion: version),
+      updateAction: eligible ? patch.action(version: number) : .openApplication(named: bundle.name))
   }
 
   static func check(_ bundle: App.Bundle) async throws -> App.Update {

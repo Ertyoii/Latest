@@ -84,10 +84,10 @@ final class ReleaseNotesMarkupTest: XCTestCase {
       <h3>Resolved issues in version 7.1.9</h3><p>Unrelated older train fix</p>
       <h2>September 15, 2026</h2><p>7.1.8</p>
       """
-    let result = await ReleaseNotesMarkup.attributedStringFromChangelogByPreparingOffMain(
-      fromHTML: html, baseURL: URL(string: "https://support.zoom.com/hc/en/article")!,
-      relevantVersion: "7.2.2 (88465)", allowFirstSectionFallback: false)
-    let text = try XCTUnwrap(result).get().string
+    let result = ReleaseNotesMarkup.attributedString(
+      from: html, baseURL: URL(string: "https://support.zoom.com/hc/en/article")!,
+      relevantVersion: "7.2.2 (88465)")
+    let text = try result.get().string
     XCTAssertTrue(text.contains("Minor bug fix"))
     XCTAssertTrue(text.contains("Resolved issues"))
     XCTAssertFalse(text.contains("Full versions"))
@@ -323,6 +323,66 @@ final class ReleaseNotesMarkupTest: XCTestCase {
     XCTAssertFalse(text.contains("requires macOS"))
   }
 
+  func testUnmatchedHistoriesAndVersionReferencesCannotBecomeCurrentNotes() throws {
+    for history in [
+      "<h2>Version 4.70</h2><p>Fixed printing in the editor.</p>",
+      "<article><h2>Editor 4.70</h2><p>Fixed a crash when printing.</p></article>",
+      "## 5.0\n- Fixed imports from 4.7\n## 4.6\n- Added more themes.",
+      "## App 5.0\nChanges since 4.7:\nImproved formatting.\n## App 4.6\nAdded shortcuts.",
+    ] {
+      XCTAssertThrowsError(
+        try ReleaseNotesMarkup.attributedString(
+          from: history, baseURL: nil, relevantVersion: "4.7"
+        ).get(), history)
+    }
+    let unversioned = try ReleaseNotesMarkup.attributedString(
+      from: "Fixed imports from 4.7 and improved search.", baseURL: nil, relevantVersion: "5.0"
+    ).get()
+    XCTAssertTrue(unversioned.string.contains("Fixed imports from 4.7"))
+  }
+
+  func testArticleWithSeveralReleasesKeepsOnlyTheRequestedSection() throws {
+    let source = """
+      <article>
+        <h2>Editor 4.7</h2><p>Improved document recovery.</p>
+        <h3>Support for macOS 15.2</h3>
+        <p>Fixed a <a href="/issues/15">printing issue</a>.</p>
+        <h2><strong>Editor 4.6</strong></h2><p>Added an older theme.</p>
+      </article>
+      """
+    let current = try ReleaseNotesMarkup.attributedString(
+      from: source, baseURL: URL(string: "https://example.org/releases"), relevantVersion: "4.7"
+    ).get()
+    XCTAssertTrue(current.string.contains("Improved document recovery"))
+    XCTAssertTrue(current.string.contains("Support for macOS 15.2"))
+    XCTAssertTrue(current.string.contains("printing issue"))
+    XCTAssertEqual(
+      current.runs.compactMap(\.link).map(\.absoluteString), ["https://example.org/issues/15"])
+    XCTAssertFalse(current.string.contains("older theme"))
+    let older = try ReleaseNotesMarkup.attributedString(
+      from: source, baseURL: nil, relevantVersion: "4.6"
+    ).get()
+    XCTAssertTrue(older.string.contains("older theme"))
+    XCTAssertFalse(older.string.contains("printing issue"))
+  }
+
+  func testRepeatedReleaseTitleAndVersionedFeatureKeepTheirBodies() throws {
+    let article = """
+      <article><header><h2>OmniPresence for Mac 1.10</h2><h3>September 8, 2026</h3>
+      <p>Requires macOS 14</p></header><h2>OmniPresence 1.10</h2>
+      <p>Improved compatibility with macOS.</p></article>
+      """
+    let notes = try ReleaseNotesMarkup.attributedString(
+      from: article, baseURL: nil, relevantVersion: "1.10"
+    ).get()
+    XCTAssertTrue(notes.string.contains("Improved compatibility"))
+    let embedded = try ReleaseNotesMarkup.attributedString(
+      from: "## Surge Engine\n### Smart Group 3.0\n- Improved policy selection.",
+      baseURL: nil, relevantVersion: "6.13.0"
+    ).get()
+    XCTAssertTrue(embedded.string.contains("Improved policy selection"))
+  }
+
   func testExactVersionsDoNotMatchAnotherPatchOrSuffix() {
     for (expected, wrong) in [("4.6.0", "4.4.6"), ("5.5.3", "5.5.1"), ("3.7.1beta1", "3.7.1")] {
       XCTAssertNil(
@@ -505,10 +565,11 @@ final class ReleaseNotesMarkupTest: XCTestCase {
     // relative-link semantics; plain-string equality would miss their loss.
     let markup =
       "<h2>Release 2.0</h2><p>Fixed <b>bold</b> and <i>italic</i> with <code>code</code>.</p><ol start=\"3\"><li>First</li><li><a href=\"notes\">Relative link</a></li></ol><script>ignored()</script><h2>Release 1.0</h2><p>Older release details.</p>"
-    let preparedOffMain = try await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
-      from: markup,
-      baseURL: URL(string: "https://example.com/releases/"), relevantVersion: "2.0"
-    ).get()
+    let preparedOffMain = try await Task.detached {
+      try ReleaseNotesMarkup.attributedString(
+        from: markup, baseURL: URL(string: "https://example.com/releases/"), relevantVersion: "2.0"
+      ).get()
+    }.value
     let reference = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .appendingPathComponent("Fixtures/PreparedRichText/notes-2.html")
     XCTAssertEqual(

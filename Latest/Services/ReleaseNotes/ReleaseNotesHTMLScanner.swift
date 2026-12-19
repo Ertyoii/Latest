@@ -33,15 +33,19 @@ extension ReleaseNotesMarkup {
     static let anchor = Tag("a")
     static let article = Tag("article")
     static let div = Tag("div")
+    static let h1 = Tag("h1")
+    static let pre = Tag("pre")
+    static let section = Tag("section")
     static let script = Tag("script")
     static let noscript = Tag("noscript")
     fileprivate static let style = Tag("style")
     fileprivate static let svg = Tag("svg")
-    fileprivate static let section = Tag("section")
-    fileprivate static let main = Tag("main")
+    static let main = Tag("main")
     fileprivate static let header = Tag("header")
     fileprivate static let nav = Tag("nav")
     fileprivate static let footer = Tag("footer")
+    fileprivate static let video = Tag("video")
+    fileprivate static let details = Tag("details")
     fileprivate static let aside = Tag("aside")
 
     private let name: [UInt8]
@@ -49,7 +53,7 @@ extension ReleaseNotesMarkup {
 
     fileprivate func matches(_ bytes: Span<UInt8>, at index: Int) -> Bool {
       guard index + name.count < bytes.count else { return false }
-      // The tag names above consist only of lowercase ASCII letters.
+      // Tag names use lowercase ASCII letters and digits.
       for offset in name.indices where bytes[index + offset] | 0x20 != name[offset] { return false }
       switch bytes[index + name.count] {
       case 9...13, 32, UInt8(ascii: "/"), UInt8(ascii: ">"): return true
@@ -108,23 +112,43 @@ extension ReleaseNotesMarkup {
     return nil
   }
 
-  static func firstHeading(in html: Substring) -> String? {
+  /// Some sites wrap their entire archive in one article. Leave sibling
+  /// releases to the section selector, but keep nested feature headings.
+  static func singleReleaseTitle(in html: Substring, candidates: [String]) -> String? {
     var source = html
     source.makeContiguousUTF8()
     let bytes = source.utf8Span.span
     var scanner = HTMLScanner()
     var opening: (level: UInt8, start: Int)?
+    var title: (level: UInt8, text: String)?
     while let token = scanner.next(in: bytes, mode: .release) {
       guard !token.selfClosing, let level = token.headingLevel(in: bytes) else { continue }
-      if token.closing {
-        guard let opening, opening.level == level else { continue }
-        return bytes.extracting(opening.start..<token.range.lowerBound).withUnsafeBufferPointer {
-          plainText(fromHTML: String(decoding: $0, as: UTF8.self))
-        }
+      if let title, level > title.level { continue }
+      if !token.closing {
+        opening = (level, token.range.upperBound)
+        continue
       }
-      opening = (level, token.range.upperBound)
+      guard let heading = opening, heading.level == level else { continue }
+      opening = nil
+      let content = bytes.extracting(heading.start..<token.range.lowerBound)
+      guard
+        let text = content.withUnsafeBufferPointer({
+          plainText(fromHTML: String(decoding: $0, as: UTF8.self))
+        })
+      else { continue }
+      if title == nil {
+        title = (level, text)
+      } else if looksLikeVersionBoundary(text),
+        !lineContainsVersionCandidate(text, candidates: candidates)
+      {
+        return nil
+      }
     }
-    return nil
+    if let title { return title.text }
+    guard let line = plainText(fromHTML: String(html))?.split(separator: "\n").first,
+      looksLikeVersionBoundary(String(line))
+    else { return nil }
+    return String(line)
   }
 
   struct HTMLToken {
@@ -149,6 +173,10 @@ extension ReleaseNotesMarkup {
       case "nav": return .nav
       case "aside": return .aside
       case "footer": return .footer
+      case "video": return .video
+      case "details":
+        let classes = attribute("class", in: bytes)?.split(whereSeparator: \.isWhitespace)
+        return classes?.contains("release-downloads") == true ? .details : nil
       case "article": tag = .article
       case "section": tag = .section
       case "main": tag = .main

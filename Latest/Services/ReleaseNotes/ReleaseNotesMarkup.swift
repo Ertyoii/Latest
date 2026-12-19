@@ -21,7 +21,7 @@ enum ReleaseNotesMarkup {
   enum Regexes {
     static let rawURL = try! NSRegularExpression(pattern: #"https?://\S+"#)
     static let versionNumber = try! NSRegularExpression(
-      pattern: #"\bv?\d+(?:\.\d+){1,}(?:\.\d+)?\b"#, options: .caseInsensitive)
+      pattern: #"\bv?\d+(?:\.\d+)+\b"#, options: .caseInsensitive)
     static let namedDate = try! NSRegularExpression(
       pattern:
         #"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}\b"#,
@@ -30,7 +30,7 @@ enum ReleaseNotesMarkup {
     static let firstRawURL = try! NSRegularExpression(pattern: #"https?://[^\s<>\"']+"#)
     static let nonBodyLine = try! NSRegularExpression(
       pattern:
-        #"(?i)^(?:download\b|extended stable\b|requires\b|for Intel & Apple|macOS.*Version|What's New in|What’s New in)|\brequires\s*$"#
+        #"(?i)^(?:download\b|extended stable\b|release date\h*:|requires\b|for Intel & Apple|macOS.*Version|What's New in|What’s New in)|\brequires\s*$"#
     )
     static let mdxDeclaration = try! NSRegularExpression(pattern: #"(?i)^(import|export)\s+"#)
     static let codeLabel = try! NSRegularExpression(pattern: #"`([^`\n]+)`"#)
@@ -84,82 +84,23 @@ enum ReleaseNotesMarkup {
     let signpostID = releaseNotesSignposter.makeSignpostID()
     let interval = releaseNotesSignposter.beginInterval("Render Release Notes", id: signpostID)
     defer { releaseNotesSignposter.endInterval("Render Release Notes", interval) }
-    guard let preparedMarkup = prepare(markup, baseURL: baseURL, relevantVersion: relevantVersion)
+    guard !Task.isCancelled, markup.utf8.count <= ReleaseNotesFetcher.maximumMarkupSize,
+      let preparedMarkup = prepare(markup, baseURL: baseURL, relevantVersion: relevantVersion),
+      !Task.isCancelled
     else {
       return .failure(LatestError.releaseNotesUnavailable)
     }
     return .success(preparedMarkup)
   }
 
-  @concurrent
-  static func attributedStringByPreparingOffMain(
-    from markup: String,
-    baseURL: URL?,
-    relevantVersion: String?
-  ) async -> ReleaseNotesProvider.ReleaseNotes {
-    let preparedMarkup = withPreparationInterval {
-      prepare(markup, baseURL: baseURL, relevantVersion: relevantVersion)
-    }
-    guard let preparedMarkup else {
-      return .failure(LatestError.releaseNotesUnavailable)
-    }
-    return .success(preparedMarkup)
-  }
-
-  @concurrent
-  static func githubAttributedStringByPreparingOffMain(
-    from markup: String,
-    title: String?,
-    baseURL: URL?,
-    relevantVersion: String?
-  ) async -> ReleaseNotesProvider.ReleaseNotes? {
-    let preparedMarkup = withPreparationInterval {
-      guard isUsefulReleaseNotesText(markup, relevantVersion: relevantVersion) else {
-        return nil
-      }
-
-      let title = title?.trimmingCharacters(in: .whitespacesAndNewlines)
-      let renderedMarkup = [title, markup].compactMap { $0 }.filter { !$0.isEmpty }
-        .joined(separator: "\n\n")
-      // The API/tag page already selected this release. Version mentions in links
-      // or download buttons must not replace its body with a trailing fragment.
-      return prepare(renderedMarkup, baseURL: baseURL, relevantVersion: nil)
-    }
-    guard let preparedMarkup else { return nil }
-    return .success(preparedMarkup)
-  }
-
-  @concurrent
-  static func attributedStringFromChangelogByPreparingOffMain(
-    fromHTML html: String,
-    baseURL: URL,
-    relevantVersion: String?,
-    allowFirstSectionFallback: Bool
-  ) async -> ReleaseNotesProvider.ReleaseNotes? {
-    let preparedMarkup = withPreparationInterval {
-      guard
-        let relevantText = relevantChangelogText(
-          fromHTML: html,
-          version: relevantVersion,
-          pageURL: baseURL,
-          allowFirstSectionFallback: allowFirstSectionFallback
-        )
-      else { return nil }
-      return prepare(relevantText, baseURL: baseURL, relevantVersion: nil)
-    }
-    guard let preparedMarkup else { return nil }
-    return .success(preparedMarkup)
-  }
-
-  private static func withPreparationInterval(
-    _ operation: () -> ReleaseNotesContent?
+  static func githubContent(
+    from markup: String, title: String?, baseURL: URL?, relevantVersion: String?
   ) -> ReleaseNotesContent? {
-    guard !Task.isCancelled else { return nil }
-    let signpostID = releaseNotesSignposter.makeSignpostID()
-    let interval = releaseNotesSignposter.beginInterval("Prepare Release Notes", id: signpostID)
-    defer { releaseNotesSignposter.endInterval("Prepare Release Notes", interval) }
-    let text = operation()
-    return Task.isCancelled ? nil : text
+    guard isUsefulReleaseNotesText(markup, relevantVersion: relevantVersion) else { return nil }
+    let title = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let source = [title, markup].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+    // This release was selected by tag. Versioned links inside it are not boundaries.
+    return try? attributedString(from: source, baseURL: baseURL).get()
   }
 
   private static func prepare(_ markup: String, baseURL: URL?, relevantVersion: String?)
@@ -170,45 +111,39 @@ enum ReleaseNotesMarkup {
     guard !trimmedMarkup.isEmpty else { return nil }
 
     let isHTML = trimmedMarkup.containsHTMLTag
-    let sourceMarkup = isHTML ? trimmedMarkup : Self.normalizedPlainText(trimmedMarkup)
-    let markup: String
-    if isHTML || sourceMarkup.containsHTMLTag,
-      let relevantVersion,
-      let text = Self.relevantChangelogText(
-        fromHTML: sourceMarkup, version: relevantVersion,
+    let source = isHTML ? trimmedMarkup : normalizedPlainText(trimmedMarkup)
+    let selected: String?
+    if let relevantVersion, isHTML {
+      selected = relevantChangelogText(
+        fromHTML: source, version: relevantVersion,
         pageURL: baseURL ?? URL(fileURLWithPath: "/"), allowFirstSectionFallback: false)
-    {
-      markup = text
+      if (baseURL?.releaseNotesSite ?? .other) != .other && selected == nil { return nil }
     } else {
-      markup =
-        Self.relevantText(
-          from: sourceMarkup, version: relevantVersion, allowFirstSectionFallback: false)
-        ?? sourceMarkup
+      selected = relevantText(
+        from: source, version: relevantVersion, allowFirstSectionFallback: false)
     }
-
-    let normalizedMarkup = Self.removingDuplicateLeadingLines(markup)
-    let isValidatedZedArticle =
-      baseURL?.releaseNotesSite == .zed
-      && ZedReleaseNotesExtractor.isUsefulZedReleaseArticleText(normalizedMarkup)
-    guard
-      isValidatedZedArticle
-        || Self.isUsefulReleaseNotesText(normalizedMarkup, relevantVersion: relevantVersion)
-    else {
-      return nil
-    }
-
+    let normalizedMarkup = removingDuplicateLeadingLines(selected ?? source)
     let markdown: String
-    if Self.prefersMarkdown(normalizedMarkup) {
-      markdown = Self.structuredMarkdown(normalizedMarkup)
-    } else if !normalizedMarkup.containsHTMLTag {
-      markdown = normalizedMarkup.replacingOccurrences(of: "\n", with: "  \n")
-    } else {
+    if normalizedMarkup.containsHTMLTag {
       guard
-        let converted = ReleaseNotesDocument.markdown(fromHTML: normalizedMarkup, baseURL: baseURL),
-        isUsefulReleaseNotesText(converted)
+        let converted = ReleaseNotesDocument.markdown(fromHTML: normalizedMarkup, baseURL: baseURL)
       else { return nil }
       markdown = converted
+    } else if prefersMarkdown(normalizedMarkup) {
+      markdown = structuredMarkdown(normalizedMarkup)
+    } else {
+      markdown = normalizedMarkup.replacingOccurrences(of: "\n", with: "  \n")
     }
+    // A versionless appcast body is valid. An unmatched release history or
+    // a page of version links must never be shown as a single release.
+    if relevantVersion != nil, selected == nil, containsReleaseHistory(markdown) { return nil }
+    // Validate the visible content once. Nested list markup can otherwise look
+    // like a page full of empty separators before HTML conversion.
+    guard
+      (baseURL?.releaseNotesSite == .zed
+        && ZedReleaseNotesExtractor.isUsefulZedReleaseArticleText(normalizedMarkup))
+        || isUsefulReleaseNotesText(markdown, relevantVersion: relevantVersion)
+    else { return nil }
     return ReleaseNotesDocument.prepare(markdown, baseURL: baseURL)
   }
 
@@ -231,13 +166,4 @@ extension String {
       options: [.regularExpression, .caseInsensitive]) != nil
   }
 
-}
-
-extension ReleaseNotesContent {
-  func mapToResolved(
-    quality: ReleaseNotesQuality,
-    provenance: ReleaseNotesProvenance
-  ) -> ResolvedReleaseNotes {
-    ResolvedReleaseNotes(content: self, quality: quality, provenance: provenance)
-  }
 }

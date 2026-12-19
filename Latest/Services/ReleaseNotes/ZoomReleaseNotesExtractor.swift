@@ -122,7 +122,7 @@ enum ZoomReleaseNotesExtractor {
         continue
       }
 
-      normalizedLines.append(trimmedLine)
+      normalizedLines.append(trimmedLine.replacingOccurrences(of: "Note :", with: "Note:"))
     }
 
     var cleanedLines = [String]()

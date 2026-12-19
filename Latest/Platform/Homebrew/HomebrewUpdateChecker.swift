@@ -45,10 +45,8 @@ struct HomebrewUpdateChecker: Sendable {
       return App.Update(
         app: bundle, remoteVersion: release.version, minimumOSVersion: nil,
         source: .directDownload, date: nil,
-        releaseNotes: .changelog(
-          urls: [URL(string: "https://delta.dev/docs/whats-in-the-latest")!],
-          versionPrefix: release.version.versionNumber, allowsLatestFallback: true,
-          fallbackHTML: nil),
+        releaseNotes: ReleaseNotesSourceCatalog.releaseNotes(
+          for: bundle, remoteVersion: release.version),
         updateAction: .builtIn { app in
           UpdateQueue.shared.addOperation(AppDownloadUpdateOperation(app: app, source: source))
         })
@@ -123,15 +121,8 @@ struct HomebrewUpdateChecker: Sendable {
 
   static func vendorAction(for bundle: App.Bundle, token: String) -> App.Update.Action {
     if token == "send-to-kindle", bundle.bundleIdentifier == "com.amazon.SendToKindle" {
-      return .external(label: "Amazon") { _ in
-        Task { @MainActor in
-          MacApplicationWorkspace.shared.open(
-            URL(string: "https://www.amazon.com/sendtokindle/mac")!)
-        }
-      }
+      return .openURL(URL(string: "https://www.amazon.com/sendtokindle/mac")!, label: "Amazon")
     }
-    return .external(label: bundle.name) { app in
-      Task { @MainActor in MacApplicationWorkspace.shared.openApplication(at: app.fileURL) }
-    }
+    return .openApplication(named: bundle.name)
   }
 }

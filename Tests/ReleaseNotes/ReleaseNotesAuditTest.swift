@@ -73,9 +73,9 @@ final class ReleaseNotesAuditTest: XCTestCase {
         malformedRows.isEmpty,
         "Malformed release notes remain:\n\(malformedRows.map(\.summary).joined(separator: "\n"))")
 
-      let regressionKeys = Set(["betterdisplay", "telegram", "zed", "zoomus"])
+      let regressionKeys = Set(["acrobat", "betterdisplay", "telegram", "zed", "zoomus"])
       let installedRegressionRows = rows.filter {
-        regressionKeys.contains(Self.normalizedBundleKey($0.bundle))
+        regressionKeys.contains(ReleaseNotesCatalogCodec.normalizedKey($0.bundle.name))
       }
       let unresolvedRegressionRows = installedRegressionRows.filter { $0.status != "accepted" }
       XCTAssertTrue(
@@ -125,6 +125,28 @@ final class ReleaseNotesAuditTest: XCTestCase {
     }
   }
 
+  func testAuditDistinguishesReleaseIndexesFromLongIndividualNotes() {
+    let bundle = App.Bundle(
+      version: Version(versionNumber: "26.003.22210", buildNumber: nil),
+      name: "Acrobat", bundleIdentifier: "com.adobe.Acrobat.Pro",
+      fileURL: URL(filePath: "/tmp/Acrobat.app"), source: .none)
+    let index =
+      "26.003.22210\nNone\nAdobe Acrobat 2024 Track Installers\u{f0c1}\n24.001.30529 Planned update"
+    let issues = Self.issues(in: index, quality: .genuine, for: bundle)
+    XCTAssertTrue(issues.contains("unrendered-anchor"))
+    XCTAssertTrue(issues.contains("vendor-page-controls"))
+    let metadata = "Visual Studio Code 1.151\nRelease date: December 15, 2026 Stable"
+    XCTAssertTrue(
+      Self.issues(in: metadata, quality: .degraded, for: bundle).contains("not-release-content"))
+    let notes =
+      "26.003.22210\nBug fixes\n"
+      + String(repeating: "• Fixed a crash when opening a PDF.\n", count: 650)
+    XCTAssertEqual(Self.issues(in: notes, quality: .genuine, for: bundle), [])
+    let archive = "2.2\nFixed crashes\n2.1\nAdded shortcuts\n2.0\nNew features"
+    XCTAssertTrue(
+      Self.issues(in: archive, quality: .genuine, for: bundle).contains("multiple-releases"))
+  }
+
   private static func issues(in text: String, quality: ReleaseNotesQuality, for bundle: App.Bundle)
     -> [String]
   {
@@ -139,7 +161,7 @@ final class ReleaseNotesAuditTest: XCTestCase {
       issues.append("mojibake")
     }
 
-    if trimmedText.range(of: #"[A-Za-z]{3,}"#, options: .regularExpression) == nil {
+    if !trimmedText.contains(where: \.isLetter) {
       issues.append("no-readable-text")
     }
 
@@ -169,15 +191,30 @@ final class ReleaseNotesAuditTest: XCTestCase {
       issues.append("not-release-content")
     }
 
-    if trimmedText.count > 20_000 {
-      issues.append("excessive-length")
+    // A single detailed release can be long. Flag actual history, controls
+    // and installer indexes instead of treating text length as a defect.
+    if lines.lazy.filter({ ReleaseNotesMarkup.isBareVersionLine($0) }).prefix(3).count == 3 {
+      issues.append("multiple-releases")
+    }
+    if trimmedText.contains("\u{f0c1}") || trimmedText.contains("¶\n")
+      || trimmedText.range(of: #"(?m) \{#[\w.-]+\}$"#, options: .regularExpression) != nil
+    {
+      issues.append("unrendered-anchor")
+    }
+    if [
+      "Track Installers", "Available installers", "Get the most recent version",
+      "More apps from Apptorium", "Show Changelog", "Hide Changelog",
+      "Download Docker Desktop:", "don't currently generate release notes",
+    ].contains(where: trimmedText.contains) {
+      issues.append("vendor-page-controls")
     }
 
-    if Self.requiresSpecificReleaseNotes(bundle), quality == .genericMetadata {
+    let key = ReleaseNotesCatalogCodec.normalizedKey(bundle.name)
+    if specificSources.contains(key), quality == .genericMetadata {
       issues.append("generic-known-source")
     }
 
-    if Self.normalizedBundleKey(bundle) == "obsidian",
+    if key == "obsidian",
       trimmedText.range(
         of: #"Includes all new features and bug fixes up to Obsidian Desktop|(?m)^\s*•?\s*iOS:"#,
         options: [.regularExpression, .caseInsensitive]) != nil
@@ -185,7 +222,7 @@ final class ReleaseNotesAuditTest: XCTestCase {
       issues.append("obsidian-mobile-release-notes")
     }
 
-    if Self.normalizedBundleKey(bundle) == "zed" {
+    if key == "zed" {
       if trimmedText.range(
         of:
           #"Version\s*:|Trusted by world-class developers|Creator of Elixir|(?m)^\s*Loading[.…]?\s*$"#,
@@ -201,7 +238,7 @@ final class ReleaseNotesAuditTest: XCTestCase {
       }
     }
 
-    if Self.normalizedBundleKey(bundle) == "zoomus" {
+    if key == "zoomus" {
       if trimmedText.range(
         of:
           #"(?s)Windows\s+macOS\s+Linux\s+Android|Type Feature title Description Platforms|Full versions"#,
@@ -220,36 +257,11 @@ final class ReleaseNotesAuditTest: XCTestCase {
     return issues
   }
 
-  private static func requiresSpecificReleaseNotes(_ bundle: App.Bundle) -> Bool {
-    let key = Self.normalizedBundleKey(bundle)
-    return [
-      "1password",
-      "appcleaner",
-      "betterdisplay",
-      "bruno",
-      "chrome",
-      "codexbar",
-      "cursor",
-      "docker",
-      "eqmac",
-      "ghostty",
-      "iina",
-      "latestdev",
-      "obsidian",
-      "pdfexpert",
-      "rectangle",
-      "surge",
-      "telegram",
-      "zed",
-      "zoomus",
-    ].contains(key)
-  }
-
-  private static func normalizedBundleKey(_ bundle: App.Bundle) -> String {
-    bundle.name.lowercased().filter { character in
-      character.isLetter || character.isNumber
-    }
-  }
+  private static let specificSources: Set<String> = [
+    "1password", "acrobat", "appcleaner", "betterdisplay", "bruno", "chrome", "codexbar",
+    "cursor", "docker", "eqmac", "ghostty", "iina", "latestdev", "obsidian", "pdfexpert",
+    "rectangle", "surge", "telegram", "zed", "zoomus",
+  ]
 
   private static func report(for rows: [AuditRow], directories: [URL]) -> String {
     var report = [String]()
@@ -366,15 +378,16 @@ extension ReleaseNotesAuditTest {
             let provider = ReleaseNotesProvider(
               persistentCache: ReleaseNotesPersistentCache(
                 directoryURL: output.appendingPathComponent(UUID().uuidString)))
-            let result = await withCheckedContinuation { continuation in
-              provider.resolvedReleaseNotes(for: app) { continuation.resume(returning: $0) }
-            }
+            let result = await Self.renderedReleaseNotes(for: app, provider: provider)
             switch result {
             case .failure(let error):
               row["status"] = "rejected"
               row["error"] = String(describing: error)
             case .success(let resolved):
-              row["status"] = "rendered"
+              let issues = Self.issues(
+                in: resolved.content.string, quality: resolved.quality, for: bundle)
+              row["status"] = issues.isEmpty ? "rendered" : "malformed"
+              if !issues.isEmpty { row["error"] = issues.joined(separator: ", ") }
               row["quality"] = String(describing: resolved.quality)
               row["provenance"] = resolved.provenance.rawValue
               row["text"] = resolved.content.string
@@ -390,6 +403,10 @@ extension ReleaseNotesAuditTest {
         let data = try JSONSerialization.data(
           withJSONObject: rows, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: URL(fileURLWithPath: reportPath), options: .atomic)
+      }
+      for row in rows where row["status"] == "malformed" {
+        XCTFail(
+          "\(row["token"] ?? "unknown") rendered malformed notes: \(row["error"] ?? "unknown")")
       }
       XCTAssertEqual(rows.count, selected.count)
       XCTAssertFalse(rows.isEmpty)

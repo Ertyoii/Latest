@@ -83,3 +83,17 @@ final class MacApplicationWorkspace: ApplicationWorkspace {
     application.dockTile.badgeLabel = label
   }
 }
+
+extension App.Update.Action {
+  static func openApplication(named name: String) -> Self {
+    .external(label: name) { app in
+      Task { @MainActor in MacApplicationWorkspace.shared.openApplication(at: app.fileURL) }
+    }
+  }
+
+  static func openURL(_ url: URL, label: String) -> Self {
+    .external(label: label) { _ in
+      Task { @MainActor in MacApplicationWorkspace.shared.open(url) }
+    }
+  }
+}

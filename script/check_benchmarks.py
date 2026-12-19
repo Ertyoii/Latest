@@ -50,7 +50,7 @@ COMPLEXITY_WORK_PER_SAMPLE = {
     "release_notes_article_selection": 182,
     "release_notes_link_selection": 498,
     "release_notes_plain_text": 53_559,  # 300 sections with three changes each
-    "release_notes_web_document": 114_692,  # 1,000 mixed-style runs and 250 links
+    "release_notes_web_document": 114_828,  # 1,000 mixed-style runs and 250 links
     "release_notes_markup_parse_and_render": 180,
     "release_notes_irregular_markdown": 1_025 + 1_030,
     "release_notes_prepare_bullets_250": 15_650,

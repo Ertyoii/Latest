@@ -38,150 +38,127 @@ struct ResolvedReleaseNotes: Sendable {
   let provenance: ReleaseNotesProvenance
 }
 
-struct ReleaseNotesContext: Sendable {
-  let bundleIdentifier: String
-  let remoteVersion: String?
-  let platform: String
-
-  init(bundleIdentifier: String, remoteVersion: String?, platform: String = "macOS") {
-    self.bundleIdentifier = bundleIdentifier
-    self.remoteVersion = remoteVersion
-    self.platform = platform
-  }
-}
-
-struct ReleaseNotesCandidate: Sendable {
-  let markup: String
-  let baseURL: URL?
-  let provenance: ReleaseNotesProvenance
-  let qualityHint: ReleaseNotesQuality
-  let declaredAppIdentifiers: Set<String>
-  let declaredVersion: String?
-  let declaredPlatforms: Set<String>
-
-  init(
-    markup: String,
-    baseURL: URL?,
-    provenance: ReleaseNotesProvenance,
-    qualityHint: ReleaseNotesQuality = .genuine,
-    declaredAppIdentifiers: Set<String> = [],
-    declaredVersion: String? = nil,
-    declaredPlatforms: Set<String> = []
-  ) {
-    self.markup = markup
-    self.baseURL = baseURL
-    self.provenance = provenance
-    self.qualityHint = qualityHint
-    self.declaredAppIdentifiers = declaredAppIdentifiers
-    self.declaredVersion = declaredVersion
-    self.declaredPlatforms = declaredPlatforms
-  }
-}
-
-enum ReleaseNotesCandidateRejection: Error, Equatable {
-  case empty
-  case malformed
-  case oversized
-  case wrongApplication
-  case wrongPlatform
-  case wrongVersion
-}
-
-struct ReleaseNotesCandidateScorer: Sendable {
-  static let maximumMarkupSize = 2 * 1_024 * 1_024
-
-  let maximumMarkupSize: Int
-
-  init(maximumMarkupSize: Int = Self.maximumMarkupSize) {
-    self.maximumMarkupSize = maximumMarkupSize
-  }
-
-  func quality(
-    of candidate: ReleaseNotesCandidate,
-    for context: ReleaseNotesContext
-  ) throws -> ReleaseNotesQuality {
-    guard candidate.markup.utf8.count <= maximumMarkupSize else {
-      throw ReleaseNotesCandidateRejection.oversized
-    }
-    let trimmedMarkup = candidate.markup.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmedMarkup.isEmpty else {
-      throw ReleaseNotesCandidateRejection.empty
-    }
-    guard !ReleaseNotesMarkup.looksLikeBinaryOrMojibakeText(trimmedMarkup) else {
-      throw ReleaseNotesCandidateRejection.malformed
-    }
-
-    if !candidate.declaredAppIdentifiers.isEmpty {
-      let expected = Self.normalizedIdentifier(context.bundleIdentifier)
-      guard
-        candidate.declaredAppIdentifiers.contains(where: {
-          Self.normalizedIdentifier($0) == expected
-        })
-      else {
-        throw ReleaseNotesCandidateRejection.wrongApplication
-      }
-    }
-
-    if let declaredVersion = candidate.declaredVersion,
-      let remoteVersion = context.remoteVersion,
-      !Self.versionsMatch(declaredVersion, remoteVersion)
-    {
-      throw ReleaseNotesCandidateRejection.wrongVersion
-    }
-
-    if !candidate.declaredPlatforms.isEmpty {
-      let expectedPlatform = context.platform.lowercased()
-      guard
-        candidate.declaredPlatforms.contains(where: {
-          $0.lowercased() == expectedPlatform
-        })
-      else {
-        throw ReleaseNotesCandidateRejection.wrongPlatform
-      }
-    }
-
-    return candidate.qualityHint
-  }
-
-  private static func normalizedIdentifier(_ value: String) -> String {
-    value.lowercased().filter { $0.isLetter || $0.isNumber }
-  }
-
-  private static func versionsMatch(_ lhs: String, _ rhs: String) -> Bool {
-    let lhs = lhs.trimmingCharacters(in: .whitespacesAndNewlines)
-    let rhs = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
-    return lhs == rhs || lhs.hasPrefix(rhs + ".") || rhs.hasPrefix(lhs + ".")
-  }
-}
-
-/// Validates and prepares one source. The provider owns ordered fallback between sources.
 struct ReleaseNotesPipeline: Sendable {
-  private let scorer: ReleaseNotesCandidateScorer
-
-  init(scorer: ReleaseNotesCandidateScorer = ReleaseNotesCandidateScorer()) {
-    self.scorer = scorer
-  }
+  let remote: ReleaseNotesRemote
 
   @concurrent
   func resolve(
-    _ candidate: ReleaseNotesCandidate,
-    for context: ReleaseNotesContext
+    _ primary: App.Update.ReleaseNotes, fallback: App.Update.ReleaseNotes?, for app: App
   ) async -> Result<ResolvedReleaseNotes, Error> {
+    let first = await load(primary, for: app)
+    let quality = (try? first.get().quality) ?? .rejected
+    guard !Task.isCancelled, quality < .genuine, let fallback,
+      fallback.cacheIdentifier != primary.cacheIdentifier,
+      case .success(let alternative) = await load(fallback, for: app),
+      alternative.quality > quality
+    else { return first }
+    return .success(alternative)
+  }
+
+  private func load(_ source: App.Update.ReleaseNotes, for app: App) async
+    -> Result<ResolvedReleaseNotes, Error>
+  {
+    let version = app.releaseNotesVersion
+    let number = version.versionNumber ?? version.buildNumber
     do {
       try Task.checkCancellation()
-      let quality = try scorer.quality(of: candidate, for: context)
-      let rendered = await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
-        from: candidate.markup,
-        baseURL: candidate.baseURL,
-        relevantVersion: context.remoteVersion
-      )
-      return rendered.map {
-        ResolvedReleaseNotes(
-          content: $0, quality: quality, provenance: candidate.provenance)
+      let notes: ResolvedReleaseNotes
+      switch source {
+      case .html(let markup):
+        notes = try render(
+          markup, version: number,
+          provenance: app.source == .appStore ? .appStore : .sparkleEmbedded)
+      case .genericMetadata(let markup):
+        notes = try render(
+          markup, version: number,
+          provenance: .homebrewMetadata, quality: .genericMetadata)
+      case .githubRelease(let url, let fallback):
+        notes = try await remote.githubReleaseNotes(
+          from: url, relevantVersion: number, fallbackHTML: fallback
+        ).get()
+      case .url(let url) where url.releaseNotesSite == .other:
+        notes = try await directNotes(from: url, version: version.versionNumber)
+      case .url(let url):
+        notes = try await changelog(
+          from: [url], version: number, allowsLatest: false,
+          fallback: nil, quality: .genuine)
+      case .changelog(let urls, let prefix, let allowsLatest, let fallback):
+        let broad = prefix.map { !ReleaseNotesMarkup.versionCandidates(from: number).contains($0) }
+        notes = try await changelog(
+          from: urls, version: prefix ?? version.versionNumber,
+          allowsLatest: allowsLatest, fallback: fallback,
+          quality: allowsLatest || broad == true ? .degraded : .genuine)
       }
+      guard !notes.content.isBlank else { throw LatestError.releaseNotesUnavailable }
+      return .success(notes)
     } catch {
       return .failure(error)
     }
+  }
+
+  private func directNotes(from url: URL, version: String?) async throws -> ResolvedReleaseNotes {
+    let html: String
+    let provenance: ReleaseNotesProvenance
+    do {
+      html = try await remote.fetchHTML(from: url)
+      provenance = .remoteURL
+    } catch FetchHTMLError.unusableText {
+      throw LatestError.releaseNotesUnavailable
+    } catch {
+      try Task.checkCancellation()
+      html = try await WebContentLoader.content(from: url)
+      provenance = .webKit
+    }
+    if let notes = try? render(html, baseURL: url, version: version, provenance: provenance) {
+      return notes
+    }
+    guard let linked = await remote.linkedChangelog(in: html, at: url, version: version)
+    else { throw LatestError.releaseNotesUnavailable }
+    return try render(linked.text, baseURL: linked.baseURL, provenance: .changelog)
+  }
+
+  private func changelog(
+    from urls: [URL], version: String?, allowsLatest: Bool, fallback: String?,
+    quality: ReleaseNotesQuality
+  ) async throws -> ResolvedReleaseNotes {
+    if let content = await remote.fetchChangelogContent(
+      from: urls, versionPrefix: version, allowsLatestFallback: allowsLatest)
+    {
+      return try render(
+        content.text, baseURL: content.baseURL, provenance: .changelog, quality: quality)
+    }
+    if let fallback {
+      return try render(
+        fallback, version: version, provenance: .bundledFallback, quality: .degraded)
+    }
+
+    // Dynamic pages may populate their release history after navigation.
+    var seen = Set<URL>()
+    for url in urls where ReleaseNotesFetcher.permits(url) && seen.insert(url).inserted {
+      try Task.checkCancellation()
+      guard
+        let text = try? await WebContentLoader.content(
+          from: url,
+          extractContent: { @concurrent html in
+            ReleaseNotesMarkup.relevantChangelogText(
+              fromHTML: html, version: version, pageURL: url,
+              allowFirstSectionFallback: allowsLatest)
+          }), let notes = try? render(text, baseURL: url, provenance: .webKit, quality: quality)
+      else { continue }
+      return notes
+    }
+    throw LatestError.releaseNotesUnavailable
+  }
+
+  private func render(
+    _ markup: String, baseURL: URL? = nil, version: String? = nil,
+    provenance: ReleaseNotesProvenance, quality: ReleaseNotesQuality = .genuine
+  ) throws -> ResolvedReleaseNotes {
+    try Task.checkCancellation()
+    let content = try ReleaseNotesMarkup.attributedString(
+      from: markup, baseURL: baseURL, relevantVersion: version
+    ).get()
+    return ResolvedReleaseNotes(content: content, quality: quality, provenance: provenance)
   }
 }
 
@@ -222,19 +199,24 @@ enum ReleaseNotesFetchError: Error, Equatable {
 }
 
 struct ReleaseNotesFetcher: Sendable {
+  static let maximumMarkupSize = 2 * 1_024 * 1_024
+  private static let downloadExtensions: Set<String> = [
+    "7z", "bz2", "dmg", "exe", "gz", "msi", "msp", "pkg", "rar", "tbz", "tgz", "xip", "xz", "zip",
+  ]
+
   private let loader: any ReleaseNotesHTTPDataLoading
   private let maximumResponseSize: Int
 
   init(
     loader: any ReleaseNotesHTTPDataLoading = URLSessionReleaseNotesHTTPDataLoader(),
-    maximumResponseSize: Int = ReleaseNotesCandidateScorer.maximumMarkupSize
+    maximumResponseSize: Int = Self.maximumMarkupSize
   ) {
     self.loader = loader
     self.maximumResponseSize = maximumResponseSize
   }
 
   static func permits(_ url: URL) -> Bool {
-    url.isHTTPSWithoutCredentials && !ReleaseNotesRemote.isLikelyDownloadURL(url)
+    url.isHTTPSWithoutCredentials && !downloadExtensions.contains(url.pathExtension.lowercased())
   }
 
   static func validate(_ response: URLResponse, maximumSize: Int) throws {
@@ -292,29 +274,5 @@ extension String.Encoding {
     let encoding = CFStringConvertIANACharSetNameToEncoding(name as CFString)
     guard encoding != kCFStringEncodingInvalidId else { return nil }
     return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(encoding))
-  }
-}
-
-extension App.Update.ReleaseNotes {
-  var provenance: ReleaseNotesProvenance {
-    switch self {
-    case .html:
-      return .sparkleEmbedded
-    case .genericMetadata:
-      return .homebrewMetadata
-    case .url:
-      return .remoteURL
-    case .githubRelease:
-      return .githubRelease
-    case .changelog:
-      return .changelog
-    }
-  }
-
-  var qualityHint: ReleaseNotesQuality {
-    if case .genericMetadata = self {
-      return .genericMetadata
-    }
-    return .genuine
   }
 }

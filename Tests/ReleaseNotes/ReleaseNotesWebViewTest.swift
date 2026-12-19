@@ -41,10 +41,9 @@ final class ReleaseNotesRenderingTest: XCTestCase {
       </script></div>
       """
     let url = try XCTUnwrap(URL(string: "https://chromereleases.googleblog.com/"))
-    let result = await ReleaseNotesMarkup.attributedStringFromChangelogByPreparingOffMain(
-      fromHTML: html, baseURL: url, relevantVersion: "156.0.8078.74",
-      allowFirstSectionFallback: false)
-    let content = try XCTUnwrap(result).get()
+    let result = ReleaseNotesMarkup.attributedString(
+      from: html, baseURL: url, relevantVersion: "156.0.8078.74")
+    let content = try result.get()
     XCTAssertEqual(
       content.string.components(separatedBy: .newlines).filter { !$0.isEmpty },
       [
@@ -94,6 +93,48 @@ final class ReleaseNotesRenderingTest: XCTestCase {
         next - first, 15,
         "Each heading and security entry must start on a new line; positions=\(positions)")
     }
+  }
+
+  func testWrappedListItemsKeepTheirIndentAndCopyAsPlainText() async throws {
+    let content = ReleaseNotesDocument.prepare(
+      """
+      # Version 2.0
+      ## Bug fixes
+      - Fixed a crash when opening a document with multiple attachments and a [link](https://example.org).
+          - Nested item
+      """)
+    let host = NSHostingView(rootView: ReleaseNotesWebView(text: content))
+    let window = offscreenTestWindow(host, width: 305, height: 280)
+    defer { window.close() }
+    let web = try XCTUnwrap(host.descendant(of: WKWebView.self))
+    try await waitForWebContent(web, containing: "Nested item")
+    let selection =
+      try await web.evaluateJavaScript(
+        """
+        const range = document.createRange();
+        range.selectNodeContents(document.querySelector('main'));
+        window.getSelection().removeAllRanges();
+        window.getSelection().addRange(range);
+        window.getSelection().toString();
+        """) as? String
+    XCTAssertEqual(selection, content.string)
+    let geometry =
+      try await web.evaluateJavaScript(
+        """
+        (() => {
+          const [heading, item, child] = document.querySelectorAll('main > span');
+          const range = document.createRange();
+          range.selectNodeContents(item.firstChild);
+          const [first, wrapped] = range.getClientRects();
+          range.selectNodeContents(child.firstChild);
+          return [parseFloat(getComputedStyle(heading).paddingTop), wrapped.left - first.left,
+                  range.getBoundingClientRect().left - first.left];
+        })()
+        """) as? [Double]
+    let offsets = try XCTUnwrap(geometry)
+    XCTAssertGreaterThan(offsets[0], 0)
+    XCTAssertGreaterThan(offsets[1], 0)
+    XCTAssertGreaterThan(offsets[2], offsets[1])
   }
 
   func testReleaseNotesSelectionLinksAndWebViewRestrictions() async throws {

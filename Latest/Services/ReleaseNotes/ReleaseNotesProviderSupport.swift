@@ -9,12 +9,6 @@
 
 import Foundation
 
-enum ReleaseNotesProviderConstants {
-  static let downloadExtensions: Set<String> = [
-    "7z", "bz2", "dmg", "exe", "gz", "msi", "pkg", "rar", "tbz", "tgz", "xip", "xz", "zip",
-  ]
-}
-
 enum FetchHTMLError: LocalizedError {
   case unusableText
   case fetchFailed
@@ -103,10 +97,6 @@ extension ReleaseNotesRemote {
     return String(html[body.contentRange]).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  static func isLikelyDownloadURL(_ url: URL) -> Bool {
-    ReleaseNotesProviderConstants.downloadExtensions.contains(url.pathExtension.lowercased())
-  }
-
   static func deduplicating(title: String?, in body: String) -> String {
     guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
       return body
@@ -178,7 +168,7 @@ final class ReleaseNotesCacheKey: NSObject {
       installedVersionKey = app.version.debugDescription
     }
     baseIdentifier = [
-      "vendor-fallback-v4",
+      "vendor-fallback-v5",
       app.bundleIdentifier,
       app.identifier.absoluteString,
       installedVersionKey,

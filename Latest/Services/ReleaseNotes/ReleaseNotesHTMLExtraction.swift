@@ -5,7 +5,55 @@ import Foundation
 
 extension ReleaseNotesMarkup {
   static func releaseContentHTML(fromHTML html: String, version: String?, pageURL: URL) -> String? {
+    let candidates = versionCandidates(from: version)
+    func matches(_ body: Substring) -> Bool {
+      guard let title = singleReleaseTitle(in: body, candidates: candidates) else { return false }
+      return lineContainsVersionCandidate(title, candidates: candidates)
+    }
+    // Vendor sites may append download menus or cross-promotions after the notes.
+    switch pageURL.host?.lowercased() {
+    case "code.visualstudio.com":
+      // Patch notices within the monthly release belong to the same article.
+      if let notes = firstElement(
+        in: html, tag: .main, withAttribute: ("class", "docs-main-content")),
+        matches(html[notes.contentRange])
+      {
+        return String(html[notes.range])
+      }
+    case "www.firefox.com":
+      if let summary = firstElement(
+        in: html, tag: .div, withAttribute: ("class", "fl-c-release-notes-summary")),
+        matches(html[summary.contentRange]),
+        let notes = firstElement(
+          in: html, tag: .section, withAttribute: ("class", "c-release-notes"))
+      {
+        return String(html[summary.range]) + html[notes.range]
+      }
+    case "www.apptorium.com":
+      if let notes = firstElement(
+        in: html, tag: .section, withAttribute: ("class", "release-notes")),
+        matches(html[notes.contentRange])
+      {
+        return String(html[notes.range])
+      }
+    case "www.obdev.at":
+      if let entry = firstElement(
+        in: html, tag: .div, withAttribute: ("class", "changelog-entry"),
+        where: { entry in
+          guard
+            let heading = singleReleaseTitle(in: html[entry.contentRange], candidates: candidates)
+          else { return false }
+          if lineContainsVersionCandidate(heading, candidates: candidates) { return true }
+          guard let version, version.hasSuffix(".0") else { return false }
+          return heading.hasPrefix("Little Snitch \(version.dropLast(2)) (")
+        })
+      {
+        return String(html[entry.range])
+      }
+    default: break
+    }
     let isObsidianChangelog = pageURL.releaseNotesSite == .obsidian
+    if isObsidianChangelog && pageURL.path.localizedCaseInsensitiveContains("mobile") { return nil }
     if let article = Self.versionedReleaseArticleHTML(
       fromHTML: html, version: version, prefersDesktop: isObsidianChangelog)
     {
@@ -13,7 +61,8 @@ extension ReleaseNotesMarkup {
     }
 
     guard isObsidianChangelog,
-      !Self.isObsidianChangelogIndex(pageURL),
+      pageURL.path.contains("desktop-"),
+      lineContainsVersionCandidate(pageURL.path, candidates: candidates),
       let element = Self.firstElement(in: html, tag: .div, withAttribute: ("class", "typeset"))
     else { return nil }
     let content = String(html[element.range])
@@ -90,14 +139,20 @@ extension ReleaseNotesMarkup {
     return result.isEmpty ? nil : String(decoding: result, as: UTF8.self)
   }
 
-  static func firstReleaseNotesURL(in markup: String, baseURL: URL?) -> URL? {
+  static func firstReleaseNotesURL(in markup: String, baseURL: URL?, version: String? = nil) -> URL?
+  {
     let visible: String
     if markup.utf8.contains(UInt8(ascii: "<")) {
+      if let baseURL, let version,
+        let match = linkedChangelogURL(fromHTML: markup, version: version, pageURL: baseURL)
+      {
+        return match
+      }
       var source = markup
       source.makeContiguousUTF8()
       let bytes = source.utf8Span.span
       var scanner = HTMLScanner()
-      while let token = scanner.next(in: bytes) {
+      while let token = scanner.next(in: bytes, mode: .release) {
         guard token.isTag(.anchor, in: bytes), let href = token.attribute("href", in: bytes),
           !href.isEmpty, let url = URL(string: href, relativeTo: baseURL)?.absoluteURL,
           isReleaseNotesLink(url)
@@ -125,6 +180,7 @@ extension ReleaseNotesMarkup {
   }
 
   static func linkedChangelogURL(fromHTML html: String, version: String?, pageURL: URL) -> URL? {
+    guard let version else { return nil }
     let candidates = versionCandidates(from: version)
     guard !candidates.isEmpty else { return nil }
     let prefix = numericPrefix(of: candidates)
@@ -134,7 +190,7 @@ extension ReleaseNotesMarkup {
     var scanner = HTMLScanner()
     var fallback: URL?
     var opening: HTMLToken?
-    while let token = scanner.next(in: bytes) {
+    while let token = scanner.next(in: bytes, mode: .release) {
       guard token.isTag(.anchor, in: bytes) else { continue }
       if !token.closing {
         // In an unquoted href the final slash is part of the path.
@@ -149,7 +205,8 @@ extension ReleaseNotesMarkup {
           continue
         }
       }
-      guard let href = start.attribute("href", in: bytes), !href.isEmpty else { continue }
+      guard let href = start.attribute("href", in: bytes), !href.isEmpty, !href.hasPrefix("#")
+      else { continue }
       let label = bytes.extracting(start.range.upperBound..<token.range.lowerBound)
         .withUnsafeBufferPointer {
           plainText(fromHTML: String(decoding: $0, as: UTF8.self)) ?? ""
@@ -158,6 +215,20 @@ extension ReleaseNotesMarkup {
       guard lineContainsVersionCandidate(searchText, candidates: candidates),
         let url = URL(string: href, relativeTo: pageURL)?.absoluteURL, isReleaseNotesLink(url)
       else { continue }
+      let site = pageURL.releaseNotesSite
+      guard site == .other || url.releaseNotesSite == site else { continue }
+      if site == .waveLink, !label.contains("(macOS)") { continue }
+      if site == .acrobat {
+        guard url.isAcrobatContinuousRelease, url.port == pageURL.port,
+          label.split(whereSeparator: \.isWhitespace).first == version[...]
+        else { continue }
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        components?.fragment = nil
+        return components?.url
+      }
+      if site == .obsidian, searchText.localizedCaseInsensitiveContains("mobile") {
+        continue
+      }
       if searchText.range(of: "desktop", options: [.caseInsensitive, .diacriticInsensitive]) != nil
       {
         return url
@@ -196,11 +267,6 @@ extension ReleaseNotesMarkup {
     text.range(of: #"^\$[0-9A-Za-z]+$"#, options: .regularExpression) != nil
   }
 
-  private static func isObsidianChangelogIndex(_ url: URL) -> Bool {
-    let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    return path == "changelog"
-  }
-
   /// Long appcast histories often consist of sibling headings and lists. Bound
   /// XML conversion to the matching section, including the next release heading
   /// so the normal Markdown selector can apply its existing boundary rules.
@@ -212,10 +278,10 @@ extension ReleaseNotesMarkup {
     let bytes = source.utf8Span.span
     var scanner = HTMLScanner()
     var containers = [String]()
-    var start: Int?
+    var start: (offset: Int, level: UInt8)?
     func section(through end: Int) -> String? {
       guard let start else { return nil }
-      return bytes.extracting(start..<end).withUnsafeBufferPointer {
+      return bytes.extracting(start.offset..<end).withUnsafeBufferPointer {
         String(decoding: $0, as: UTF8.self)
       }
     }
@@ -237,6 +303,7 @@ extension ReleaseNotesMarkup {
         let close = scanner.next(in: bytes), close.closing,
         close.headingLevel(in: bytes) == level
       else { return nil }
+      if let start, level > start.level { continue }
       let content = bytes.extracting(token.range.upperBound..<close.range.lowerBound)
       if start == nil, !content.withUnsafeBufferPointer({ mayContainVersion($0, prefix: prefix) }) {
         continue
@@ -246,13 +313,13 @@ extension ReleaseNotesMarkup {
       let heading = "# " + text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard looksLikeVersionBoundary(heading) else { continue }
       if start != nil {
-        if !heading.localizedCaseInsensitiveContains(version) {
+        if !lineContainsVersionCandidate(heading, candidates: candidates) {
           return section(through: close.range.upperBound)
         }
       } else if lineContainsVersionCandidate(heading, candidates: candidates),
         !looksLikeDenseVersionNavigation(heading)
       {
-        start = token.range.lowerBound
+        start = (token.range.lowerBound, level)
       }
     }
     return containers.isEmpty ? section(through: bytes.count) : nil
@@ -268,12 +335,9 @@ extension ReleaseNotesMarkup {
     let article = firstElement(in: html, tag: .article) { element in
       var body = html[element.contentRange]
       if let prefix, !body.withUTF8({ mayContainVersion($0, prefix: prefix) }) { return false }
-      // Most articles belong to other versions. Only normalize the heading
-      // until a match needs the full body.
-      let heading =
-        firstHeading(in: body)
-        ?? String((Self.plainText(fromHTML: String(body)) ?? String(body)).prefix(200))
-      guard Self.lineContainsVersionCandidate(heading, candidates: candidates) else { return false }
+      guard let heading = singleReleaseTitle(in: body, candidates: candidates),
+        lineContainsVersionCandidate(heading, candidates: candidates)
+      else { return false }
       if prefersDesktop && heading.localizedCaseInsensitiveContains("Mobile") { return false }
       let article = String(html[element.range])
       guard Self.isUsefulReleaseNotesText(article, relevantVersion: version) else { return false }

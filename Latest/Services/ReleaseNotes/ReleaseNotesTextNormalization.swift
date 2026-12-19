@@ -6,7 +6,8 @@ import Foundation
 extension ReleaseNotesMarkup {
   static func isUsefulReleaseNotesText(_ text: String, relevantVersion: String? = nil) -> Bool {
     let displayText: String
-    if text.containsHTMLTag {
+    let isHTML = text.containsHTMLTag
+    if isHTML {
       guard let plainText = Self.plainText(fromHTML: text) else {
         return false
       }
@@ -24,6 +25,20 @@ extension ReleaseNotesMarkup {
     let lines = sourceLines.map {
       cleaningInlineMarkdown(in: $0).trimmingCharacters(in: .whitespaces)
     }
+    // Version links with dates and installer labels are navigation, even
+    // when those labels contain enough words to pass the body check.
+    if !isHTML, text.contains("](") {
+      let body = sourceLines.filter { !$0.isEmpty && !$0.hasPrefix("#") }
+      if !body.isEmpty,
+        body.allSatisfy({ line in
+          line.range(
+            of: #"^\h*(?:[-*•]\h+)?\[[^\]]*\d+\.\d+[^\]]*\]\([^)]+\)\h*$"#,
+            options: .regularExpression) != nil
+        })
+      {
+        return false
+      }
+    }
     let lowercasedLines = lines.map { $0.lowercased() }
     let navigation = Set(lowercasedLines)
     if navigation.contains("conversation")
@@ -36,7 +51,9 @@ extension ReleaseNotesMarkup {
     {
       return false
     }
-    if displayText.localizedCaseInsensitiveContains("If you are not redirected automatically") {
+    if displayText.localizedCaseInsensitiveContains("If you are not redirected automatically")
+      || displayText.localizedCaseInsensitiveContains("don't currently generate release notes")
+    {
       return false
     }
     let title = lines.prefix(5).joined(separator: " ")
@@ -247,75 +264,52 @@ extension ReleaseNotesMarkup {
 
   static func normalizedPlainText(_ text: String) -> String {
     var result = Self.removingMarkdownFrontMatter(from: text)
-    result = Self.removingMDXScaffolding(from: result)
     if result.contains("·") {
       result = result.replacingOccurrences(
         of: #"(?i)(\s·\s*Changelog)\s+"#, with: "$1\n", options: .regularExpression)
     }
     if result.utf8.contains(UInt8(ascii: ",")), result.utf8.contains(UInt8(ascii: ".")) {
       result = result.replacingOccurrences(
-        of: #"(?i)(^|\s)(v?\d+(?:\.\d+){1,}\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4})\s+(?!·)"#,
+        of: #"(?i)(^|\s)(v?\d+(?:\.\d+)+\h+[A-Z][a-z]+\h+\d{1,2},\h+\d{4})\h+(?!·)"#,
         with: "$1$2\n", options: .regularExpression)
       result = result.replacingOccurrences(
-        of: #"(\S)\s+(?=v?\d+(?:\.\d+){1,}\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}\b)"#, with: "$1\n",
+        of: #"(\S)\h+(?=v?\d+(?:\.\d+)+\h+[A-Z][a-z]+\h+\d{1,2},\h+\d{4}\b)"#, with: "$1\n",
         options: [.regularExpression, .caseInsensitive])
     }
 
-    let lines = result.components(separatedBy: .newlines).map {
-      Self.splittingRepeatedHeadingPrefix(in: $0)
+    return mapProseLines(result) { line in
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      let range = NSRange(location: 0, length: trimmed.utf16.count)
+      if Regexes.mdxDeclaration.firstMatch(in: trimmed, range: range) != nil { return nil }
+      if trimmed.hasPrefix("<"),
+        trimmed.range(
+          of: #"^</?[A-Z][A-Za-z0-9]*(?:\s+[^>]*)?/?>$"#, options: .regularExpression) != nil
+      {
+        return nil
+      }
+      return splittingRepeatedHeadingPrefix(in: line)
     }
-    return lines.joined(separator: "\n")
   }
 
   private static func removingMarkdownFrontMatter(from text: String) -> String {
-    guard text.range(of: "---", options: .literal) != nil else { return text }
+    guard text.contains("---") else { return text }
     let normalizedText = text.replacingOccurrences(of: "\r\n", with: "\n")
     if let compactRange = normalizedText.range(
-      of: #"(?s)\A---\s+.*?\s+---\s*"#, options: .regularExpression)
+      of: #"\A---\h+\S[^\n]*?\h+---(?=\s|\z)"#, options: .regularExpression)
     {
       return String(normalizedText[compactRange.upperBound...]).trimmingCharacters(
         in: .whitespacesAndNewlines)
     }
 
     let lines = normalizedText.components(separatedBy: "\n")
-    let firstLine = lines.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if firstLine == "---" {
-      for index in lines.indices.dropFirst() {
-        if lines[index].trimmingCharacters(in: .whitespacesAndNewlines) == "---" {
-          return lines.dropFirst(index + 1).joined(separator: "\n").trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        }
-      }
-
-      return text
-    }
-
-    if firstLine?.hasPrefix("title:") == true || firstLine?.hasPrefix("description:") == true {
-      for index in lines.indices {
-        if lines[index].trimmingCharacters(in: .whitespacesAndNewlines) == "---" {
-          return lines.dropFirst(index + 1).joined(separator: "\n").trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        }
-      }
-    }
-
-    return text
-  }
-
-  private static func removingMDXScaffolding(from text: String) -> String {
-    let lines = text.components(separatedBy: .newlines).compactMap { line -> String? in
-      let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
-      let range = NSRange(location: 0, length: trimmedLine.utf16.count)
-      if Regexes.mdxDeclaration.firstMatch(in: trimmedLine, range: range) != nil { return nil }
-      if trimmedLine.hasPrefix("<"),
-        trimmedLine.range(
-          of: #"^</?[A-Z][A-Za-z0-9]*(?:\s+[^>]*)?/?>$"#, options: .regularExpression) != nil
-      {
-        return nil
-      }
-      return line
-    }
-    return lines.joined(separator: "\n")
+    guard let first = lines.first?.trimmingCharacters(in: .whitespaces).lowercased(),
+      first == "---" || first.hasPrefix("title:") || first.hasPrefix("description:"),
+      let end = lines.dropFirst().firstIndex(where: {
+        $0.trimmingCharacters(in: .whitespaces) == "---"
+      })
+    else { return text }
+    return lines.dropFirst(end + 1).joined(separator: "\n").trimmingCharacters(
+      in: .whitespacesAndNewlines)
   }
 
   /// Locate a [label]( prefix. A failed closing bracket also rules out every

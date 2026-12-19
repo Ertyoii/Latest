@@ -7,6 +7,13 @@
     "versionPrefix": "exact"
   },
   {
+    "keys": ["com.adobe.Acrobat.Pro", "com.adobe.Reader"],
+    "homebrewTokens": ["adobe-acrobat-pro", "adobe-acrobat-reader"],
+    "kind": "changelog",
+    "urlTemplate": "https://www.adobe.com/devnet-docs/acrobatetk/tools/ReleaseNotesDC/",
+    "versionPrefix": "exact"
+  },
+  {
     "keys": ["betterdisplay", "comgithubwaydabberbetterdisplay", "probetterdisplaybetterdisplay"],
     "homebrewTokens": ["betterdisplay"],
     "kind": "github",
@@ -318,8 +325,8 @@
     "keys": ["raycast", "comraycastmacos"],
     "homebrewTokens": ["raycast"],
     "kind": "changelog",
-    "urlTemplate": "https://www.raycast.com/changelog",
-    "versionPrefix": "exact"
+    "urlTemplate": "https://www.raycast.com/changelog/macos/{major-minor-dashes}",
+    "versionPrefix": "majorMinor"
   },
   {
     "keys": ["slack", "comtinyspeckslackmacgap"],
@@ -445,6 +452,10 @@
     "homebrewTokens": ["little-snitch", "little-snitch@nightly"],
     "kind": "changelog",
     "urlTemplate": "https://www.obdev.at/products/littlesnitch/releasenotes.html",
+    "archives": {
+      "5": "https://www.obdev.at/products/littlesnitch/releasenotes5.html",
+      "6": "https://www.obdev.at/products/littlesnitch/releasenotes6.html"
+    },
     "versionPrefix": "exact"
   },
   {
@@ -507,7 +518,7 @@
     "keys": ["elgatowavelink", "comelgatowavelink"],
     "homebrewTokens": ["elgato-wave-link"],
     "kind": "changelog",
-    "urlTemplate": "https://help.elgato.com/hc/en-us/sections/4913442828941-Wave-Link-Release-Notesverf%C3%BCgbar",
+    "urlTemplate": "https://help.elgato.com/hc/en-us/sections/4913442828941-Wave-Link-Release-Notes",
     "versionPrefix": "exact"
   },
   {
@@ -556,8 +567,8 @@
     "keys": ["istatmenus", "comegomenuistatmenus"],
     "homebrewTokens": ["istat-menus", "istat-menus@5", "istat-menus@6"],
     "kind": "changelog",
-    "urlTemplate": "https://weather.bjango.com/mac/istatmenus/versionhistory/",
-    "versionPrefix": "exact"
+    "urlTemplate": "https://bjango.com/mac/istatmenus/versionhistory/",
+    "versionPrefix": "majorMinor"
   },
   {
     "keys": ["teacode", "comapptoriumteacode", "comapptoriumteacodepaddle"],
@@ -616,7 +627,8 @@
     "keys": ["parallelsdesktop", "comparallelsdesktopconsole"],
     "homebrewTokens": ["parallels"],
     "kind": "changelog",
-    "urlTemplate": "https://kb.parallels.com/en/131014",
+    "urlTemplate": "https://kb.parallels.com/en/131168",
+    "archives": { "26": "https://kb.parallels.com/en/131014" },
     "versionPrefix": "exact"
   },
   {
@@ -678,6 +690,7 @@
     "homebrewTokens": [],
     "kind": "changelog",
     "versionPrefix": "exact",
+    "allowsLatestFallback": true,
     "urlTemplate": "https://delta.dev/docs/whats-in-the-latest"
   }
 ]

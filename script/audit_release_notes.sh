@@ -62,6 +62,7 @@ AUDIT_REPORT="$BUILD_DIR/release-notes-audit.txt"
 mkdir -p "$BUILD_DIR" "$MODULE_CACHE"
 
 echo "Offline release-note fixture audit:"
+echo "- Acrobat: the selected Continuous release excludes installer indexes and empty sections"
 echo "- AppCleaner: multi-release HTML is trimmed to the current version"
 echo "- BetterDisplay-style blanks: empty output is rejected"
 echo "- Bruno/Rectangle/Obsidian: version-only and link-only stubs are rejected or followed"
@@ -77,11 +78,13 @@ else
 fi
 
 only_testing=(
+  "Latest Tests/ReleaseNotesAuditTest/testAuditDistinguishesReleaseIndexesFromLongIndividualNotes"
   "Latest Tests/ReleaseNotesDocumentTest"
   "Latest Tests/ReleaseNotesMarkupTest"
   "Latest Tests/ReleaseNotesCatalogTest"
   "Latest Tests/ReleaseNotesProviderTest"
   "Latest Tests/ReleaseNotesPipelineTest"
+  "Latest Tests/SparkleUpdateCheckerTest"
 )
 
 swift_flags=""

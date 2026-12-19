@@ -129,10 +129,6 @@ extension SparkleUpdateOperation: SPUUserDriver {
     self.finish()
   }
 
-  func showUpdateInFocus() {
-    // Noop
-  }
-
   func showDownloadInitiated(cancellation: @escaping () -> Void) {
     if self.isCancelled || self.isFinished {
       cancellation()
@@ -230,13 +226,9 @@ extension SparkleUpdateOperation: SPUUserDriver {
 
   // MARK: - Ignored Methods
 
-  // Sparkle calls this SPUUserDriver requirement through its protocol.
-  // swiftlint:disable:next unused_declaration
-  func showCanCheck(forUpdates canCheckForUpdates: Bool) {}
-  func dismissUserInitiatedUpdateCheck() {}
+  func showUpdateInFocus() {}
   func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}
   func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
-  func showSendingTerminationSignal() {}
   func dismissUpdateInstallation() {}
 
 }

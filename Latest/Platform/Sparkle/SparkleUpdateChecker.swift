@@ -48,23 +48,23 @@ final class SparkleUpdateChecker: NSObject {
     let minimumOSVersion = release.minimumSystemVersion.flatMap {
       try? OperatingSystemVersion(string: $0)
     }
-    var releaseNotes: App.Update.ReleaseNotes?
+    let releaseNotes: App.Update.ReleaseNotes?
     if let description = release.description,
-      ReleaseNotesMarkup.isUsefulReleaseNotesText(
-        description, relevantVersion: version.versionNumber)
+      let visible = ReleaseNotesDocument.markdown(fromHTML: description, baseURL: feed),
+      ReleaseNotesMarkup.isUsefulReleaseNotesText(visible, relevantVersion: version.versionNumber)
     {
       releaseNotes = .html(string: description)
     } else if let url = release.releaseNotesURL
       ?? release.description.flatMap({
-        ReleaseNotesMarkup.firstReleaseNotesURL(in: $0, baseURL: feed)
+        ReleaseNotesMarkup.firstReleaseNotesURL(
+          in: $0, baseURL: feed, version: version.versionNumber)
       })
     {
       releaseNotes =
         ReleaseNotesSourceCatalog.releaseNotes(
           forSparkleReleaseNotesURL: url, bundle: app, remoteVersion: version
         ) ?? .url(url: url)
-    }
-    if releaseNotes == nil {
+    } else {
       releaseNotes = ReleaseNotesSourceCatalog.releaseNotes(for: app, remoteVersion: version)
     }
     let action: App.Update.Action
@@ -72,13 +72,9 @@ final class SparkleUpdateChecker: NSObject {
       // A publisher can list a paid upgrade or other informational release
       // without offering an installable enclosure. Exclude it from Update All.
       if url.isHTTPSWithoutCredentials, let host = url.host {
-        action = .external(label: host) { _ in
-          Task { @MainActor in MacApplicationWorkspace.shared.open(url) }
-        }
+        action = .openURL(url, label: host)
       } else {
-        action = .external(label: app.name) { app in
-          Task { @MainActor in MacApplicationWorkspace.shared.openApplication(at: app.fileURL) }
-        }
+        action = .openApplication(named: app.name)
       }
     } else {
       action = .builtIn { app in
@@ -220,11 +216,6 @@ extension SparkleUpdateChecker: SPUUserDriver {
     withApplicationTerminated applicationTerminated: Bool,
     retryTerminatingApplication: @escaping () -> Void
   ) {}
-  // Sparkle calls this SPUUserDriver requirement through its protocol.
-  // swiftlint:disable:next unused_declaration
-  func showCanCheck(forUpdates canCheckForUpdates: Bool) {}
-  func dismissUserInitiatedUpdateCheck() {}
-  func showSendingTerminationSignal() {}
   func dismissUpdateInstallation() {}
 }
 

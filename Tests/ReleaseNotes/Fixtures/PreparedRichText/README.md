@@ -6,6 +6,8 @@ On 2026-11-01, the overscroll fix updated the four HTML fixtures from `8336ae3` 
 
 On 2026-11-01, the white-flash fix updated only the page shell of the four `notes-*.html` fixtures from base commit `8336ae3`: an early `color-scheme` meta tag and a transparent body background let the native detail surface own the background while WebKit synchronizes appearance. These were targeted text edits, not regenerated renderer output. Each original `<body>` and its rich-text markup remain byte-identical, and all legacy RTF plist payloads remain unchanged. The white-flash change did not modify scrolling styles.
 
+On 2026-12-19, the renderer began honoring section spacing and list indentation. The four HTML fixtures gained the corresponding CSS. The list lines in `notes-0.html` and `notes-2.html` gained wrappers for hanging indents. All text, inline formatting, link targets and original RTF payloads are unchanged.
+
 `ReleaseNotesMarkupTest.testPreparedRichTextMatchesOriginalHTMLAndLegacyCache` requires identical HTML for headings, combined inline styles, links, nested lists, code blocks, Unicode, HTML and plain text. It also requires existing RTF payloads and newly written payloads to render the same HTML. The original payload timestamps are fixture metadata; these tests decode the payload directly without renewing or checking its cache lifetime.
 
 Regenerate only from a reviewed original implementation when intentionally changing the rendering contract.
