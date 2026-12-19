@@ -137,6 +137,9 @@ extension App.Update {
     /// The update will be performed within this app.
     case builtIn(block: UpdateAction)
 
+    /// Requires explicit intent for this app, e.g. interrupting an active call.
+    case individual(block: UpdateAction)
+
     /// No updater is available to update this app. An external program will be launched to perform the update.
     case external(label: String, block: UpdateAction)
 
@@ -145,7 +148,7 @@ extension App.Update {
       switch self {
       case .builtIn(let block):
         block(bundle)
-      case .external(_, let block):
+      case .individual(let block), .external(_, let block):
         if !isBulkUpdate { block(bundle) }
       }
     }

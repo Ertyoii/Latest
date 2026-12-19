@@ -181,6 +181,8 @@ enum BundleCollector {
       from: infoDictionary, bundleIdentifier: identifier, bundleURL: url) != nil
     {
       source = .sparkle
+    } else if identifier == "com.max-langer.Latest.dev" {
+      source = .localBuild
     } else {
       source = .none
     }

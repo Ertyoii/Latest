@@ -25,6 +25,24 @@ extension App {
     /// A vendor-signed standalone application download installed within Latest.
     case directDownload
 
+    /// A specific installation managed by Homebrew.
+    case managedCask
+
+    /// The running vendor app has already staged this update.
+    case restart
+
+    /// The vendor launcher can activate a signed payload without quitting an app.
+    case launch
+
+    /// A signed third-party installation package, installed with the user's approval.
+    case vendorPackage
+
+    /// Latest can verify and open an installer that requires vendor interaction.
+    case guidedInstaller
+
+    /// A development build without a configured distribution channel.
+    case localBuild
+
     /// A vendor feed whose installer must be opened outside Latest.
     case vendor
 
@@ -44,6 +62,8 @@ extension App.Source {
     /// There is some update information available, but it may be incomplete. In-app updates do not work.
     case limited
 
+    case local
+
     /// The source is unknown and no update information is available.
     case none
   }
@@ -53,9 +73,11 @@ extension App.Source {
     switch self {
     case .none:
       return .none
-    case .sparkle, .appStore, .directDownload:
+    case .sparkle, .appStore, .directDownload, .managedCask, .restart, .launch, .vendorPackage:
       return .full
-    case .homebrew, .vendor:
+    case .localBuild:
+      return .local
+    case .homebrew, .vendor, .guidedInstaller:
       return .limited
     }
   }

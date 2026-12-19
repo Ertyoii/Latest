@@ -20,6 +20,56 @@ struct AppListSnapshot {
     let availableUpdates: [App]
     let installedUpdates: [App]
     let ignoredUpdates: [App]
+    let components: Components
+  }
+
+  /// Keep the original discovery inventory intact. Group only known companion
+  /// paths with their actual installed parent, and never hide an independent update.
+  private struct Components {
+    var byParent = [URL: [App]]()
+    var parents = [URL: App]()
+
+    init(_ apps: [App]) {
+      for child in apps where !child.updateAvailable && child.bundle.source == .none {
+        let parentID: String
+        let path: String
+        switch child.bundleIdentifier {
+        case "com.amazon.SendToKindleUninstaller", "com.amazon.UsbFileManager":
+          let file =
+            child.bundleIdentifier == "com.amazon.UsbFileManager"
+            ? "USB File Manager.app" : "Uninstall Send to Kindle.app"
+          guard child.fileURL.lastPathComponent == file else { continue }
+          parentID = "com.amazon.SendToKindle"
+          path =
+            child.fileURL.deletingLastPathComponent().appending(path: "Send to Kindle.app").path
+        case "com.logi.pluginservice":
+          guard child.fileURL.path == "/Applications/Utilities/LogiPluginService.app" else {
+            continue
+          }
+          parentID = "com.logi.optionsplus"
+          path = "/Applications/logioptionsplus.app"
+        default: continue
+        }
+        guard
+          let parent = apps.first(where: {
+            $0.bundleIdentifier == parentID && $0.fileURL.path == path
+          })
+        else { continue }
+        byParent[parent.identifier, default: []].append(child)
+        parents[child.identifier] = parent
+      }
+      for key in byParent.keys {
+        byParent[key]?.sort { $0.name < $1.name }
+      }
+    }
+  }
+
+  func components(of app: App) -> [App] {
+    preparedSections.components.byParent[app.identifier] ?? []
+  }
+
+  func parent(of app: App) -> App? {
+    preparedSections.components.parents[app.identifier]
   }
 
   /// The query after which apps can be filtered
@@ -146,8 +196,10 @@ struct AppListSnapshot {
     var availableUpdates = [App]()
     var installedUpdates = [App]()
     var ignoredUpdates = [App]()
+    let components = Components(apps)
 
     for app in apps {
+      if !components.parents.isEmpty && components.parents[app.identifier] != nil { continue }
       // Filter installed updates
       if !showInstalledUpdates && !(app.updateAvailable || app.isIgnored) {
         continue
@@ -186,7 +238,8 @@ struct AppListSnapshot {
       // results arrive. Newly visible rows obey the same order as existing ones.
       Self.sort(&installedUpdates, by: sortOrder, usingInstalledDate: true)
       return PreparedSections(
-        availableUpdates: [], installedUpdates: installedUpdates, ignoredUpdates: [])
+        availableUpdates: [], installedUpdates: installedUpdates, ignoredUpdates: [],
+        components: components)
     }
 
     Self.sort(&availableUpdates, by: sortOrder)
@@ -195,14 +248,16 @@ struct AppListSnapshot {
     return PreparedSections(
       availableUpdates: availableUpdates,
       installedUpdates: installedUpdates,
-      ignoredUpdates: ignoredUpdates
+      ignoredUpdates: ignoredUpdates, components: components
     )
   }
 
   private static func generateSections(
     from preparedSections: PreparedSections, filterQuery: String?
   ) -> [SectionContent] {
-    let filter = filterQuery.flatMap { $0.isEmpty ? nil : NameFilter(query: $0) }
+    let filter = filterQuery.flatMap {
+      $0.isEmpty ? nil : NameFilter(query: $0, components: preparedSections.components)
+    }
     let availableUpdates =
       filter?.apply(to: preparedSections.availableUpdates)
       ?? preparedSections.availableUpdates
@@ -247,8 +302,9 @@ struct AppListSnapshot {
     let asciiQuery: String?
     let requiresUnicodeName: Bool
     let invalid: Bool
+    private var matchingParents = Set<URL>()
 
-    init(query: String) {
+    init(query: String, components: Components) {
       let current = Locale.current
       self.query = query as CFString
       locale = current as CFLocale
@@ -262,17 +318,27 @@ struct AppListSnapshot {
         language != "tr" && language != "az" && ascii ? query.lowercased() : nil
       // Case folding can map ß to ss, but never an ideograph to ASCII.
       requiresUnicodeName = !ascii && query.unicodeScalars.contains { $0.properties.isIdeographic }
+      guard !invalid else { return }
+      for (parent, children) in components.byParent
+      where children.contains(where: {
+        localizedMatch($0.name)
+          || localizedMatch($0.fileURL.deletingPathExtension().lastPathComponent)
+      }) {
+        matchingParents.insert(parent)
+      }
     }
 
     func apply(to apps: [App]) -> [App] {
       guard !invalid, !apps.isEmpty else { return [] }
       guard var asciiQuery else {
         return matching(apps) {
-          !(requiresUnicodeName && $0.bundle.nameIsASCII) && localizedMatch($0.name)
+          (!matchingParents.isEmpty && matchingParents.contains($0.identifier))
+            || (!(requiresUnicodeName && $0.bundle.nameIsASCII) && localizedMatch($0.name))
         }
       }
       return asciiQuery.withUTF8 { needle in
         matching(apps) { app in
+          if !matchingParents.isEmpty && matchingParents.contains(app.identifier) { return true }
           guard app.bundle.nameIsASCII else { return localizedMatch(app.name) }
           var name = app.bundle.lowercasedName
           return name.withUTF8 { $0.containsBytes(needle) }

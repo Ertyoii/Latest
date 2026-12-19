@@ -7,15 +7,25 @@ import Security
 final class AppDownloadUpdateOperation: DownloadUpdateOperation, @unchecked Sendable {
   private let source: AppDownloadSource
 
-  init(app: App.Bundle, source: AppDownloadSource) {
+  init(app: App.Bundle, source: AppDownloadSource, version: String? = nil) {
     self.source = source
-    super.init(app: app)
+    super.init(app: app, offer: version.map { (.directDownload, $0) })
   }
 
   override func performUpdate() async throws {
     let release = try await source.release()
     guard app.version.comparisonForUpdate(to: release.version) == .older else {
       throw AppDownloadError.versionMismatch
+    }
+    let standalone: StandaloneCask?
+    if case .homebrew(let token) = source, let cask = StandaloneCask(rawValue: token) {
+      guard cask.acceptsRelease(release, replacing: app),
+        release.version.versionNumber == offer?.version,
+        cask.ownership(of: app) == .standalone
+      else { throw AppDownloadError.invalidMetadata }
+      standalone = cask
+    } else {
+      standalone = nil
     }
     let manager = FileManager.default
     let work = manager.temporaryDirectory.appendingPathComponent("Latest-" + UUID().uuidString)
@@ -27,7 +37,8 @@ final class AppDownloadUpdateOperation: DownloadUpdateOperation, @unchecked Send
     // Stage on the destination volume before touching the installed app.
     let stage = app.fileURL.deletingLastPathComponent()
       .appendingPathComponent(".latest-update-" + UUID().uuidString)
-    try manager.createDirectory(at: stage, withIntermediateDirectories: true)
+    try manager.createDirectory(
+      at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { Self.removeStageUnlessRecoveryIsNeeded(stage) }
     let candidate = stage.appendingPathComponent("candidate.app")
     let extracted = work.appendingPathComponent("payload")
@@ -36,10 +47,29 @@ final class AppDownloadUpdateOperation: DownloadUpdateOperation, @unchecked Send
     try await Self.stageApp(
       from: archive, appPath: release.appPath, extracted: extracted, to: candidate)
     try Self.validate(candidate: candidate, replacing: app, expectedVersion: release.version)
+    if standalone != nil {
+      guard let current = BundleCollector.collectBundle(at: app.fileURL),
+        current.matchesMetadata(of: app),
+        BundleCollector.collectBundle(at: candidate)?.version.versionNumber
+          == release.version.versionNumber
+      else { throw AppDownloadError.versionMismatch }
+    }
     try await withApplicationClosed { [self] in
+      if let standalone {
+        guard standalone.vendor.validates(candidate),
+          BundleCollector.collectBundle(at: candidate)?.version.versionNumber
+            == release.version.versionNumber
+        else { throw AppDownloadError.identityMismatch }
+      }
       guard let current = BundleCollector.collectBundle(at: app.fileURL),
         current.bundleIdentifier == app.bundleIdentifier, current.version == app.version
       else { throw AppDownloadError.versionMismatch }
+      if let standalone {
+        guard standalone.supports(current), standalone.ownership(of: current) == .standalone,
+          current.matchesMetadata(of: app)
+        else { throw AppDownloadError.versionMismatch }
+      }
+      try requireClosed()
       try beginCommit()
       progressState = .installing
       try Self.replaceItem(at: app.fileURL, with: candidate, backupDirectory: stage)
@@ -48,6 +78,14 @@ final class AppDownloadUpdateOperation: DownloadUpdateOperation, @unchecked Send
 
   /// Copies a downloaded bundle into staging and releases any mounted image before returning.
   static func stageApp(from archive: URL, appPath: String, extracted: URL, to candidate: URL)
+    async throws
+  {
+    try await stageItem(from: archive, path: appPath, extracted: extracted, to: candidate)
+  }
+
+  /// Garmin distributes a single signed flat package inside a disk image.
+  /// Copy the named item only and detach the image before verification.
+  static func stageItem(from archive: URL, path: String, extracted: URL, to candidate: URL)
     async throws
   {
     let isDiskImage = archive.pathExtension == "dmg"
@@ -65,7 +103,7 @@ final class AppDownloadUpdateOperation: DownloadUpdateOperation, @unchecked Send
       } else {
         try await Self.extractZIP(at: archive, to: extracted)
       }
-      let sourceApp = extracted.appendingPathComponent(appPath)
+      let sourceApp = extracted.appendingPathComponent(path)
       guard
         sourceApp.resolvingSymlinksInPath().path.hasPrefix(
           extracted.resolvingSymlinksInPath().path + "/")

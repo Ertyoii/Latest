@@ -32,7 +32,24 @@ enum UpdateProgressState: Sendable {
   case cancelling
 }
 
-struct AppStoreUpdateFailure: LocalizedError {
+/// Keep recovery available across sidebar selections for the matching offer.
+protocol RecoverableUpdateFailure: LocalizedError {}
+
+struct VendorUpdateFailure: RecoverableUpdateFailure {
+  let bundleIdentifier: String
+  let installedVersion: Version
+  let source: App.Source
+  let target: String
+  let errorDescription: String?
+
+  func matches(_ app: App) -> Bool {
+    app.updateAvailable && app.bundleIdentifier == bundleIdentifier
+      && app.version == installedVersion && app.source == source
+      && app.remoteVersion?.versionNumber == target
+  }
+}
+
+struct AppStoreUpdateFailure: RecoverableUpdateFailure {
   let pageURL: URL
   let installedVersion: Version
   let cause: Error

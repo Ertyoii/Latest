@@ -47,12 +47,12 @@ struct SidebarInputFixture {
   }
 
   func captureRow(for app: Latest.App) async throws -> NSBitmapImageRep {
-    let bitmap = try await settledWindowBitmap(window)
     let frame = try contentFrame(for: app)
     let crop = CGRect(
       x: frame.minX * 2, y: (window.frame.height - frame.maxY) * 2,
       width: frame.width * 2, height: frame.height * 2)
-    return NSBitmapImageRep(cgImage: try XCTUnwrap(bitmap.cgImage?.cropping(to: crop)))
+    // The insertion point in the search field can blink while the row is stable.
+    return try await settledWindowBitmap(window, crop: crop)
   }
 
   func clickProgress(for app: Latest.App) async throws {

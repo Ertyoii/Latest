@@ -9,6 +9,7 @@ Start with the behavior you want to change. The [README](../README.md) lists the
 | Search and selection | [AppListSnapshot](../Latest/Features/Updates/AppListSnapshot.swift), [UpdatesListViewModel](../Latest/Features/Updates/UpdatesListViewModel.swift), [scroll list](../Latest/Features/Updates/UpdatesScrollList.swift) | [Ordering](../Tests/Updates/AppListSnapshotTest.swift), [rendering](../Tests/Updates/SidebarRenderingTest.swift), [input](../Tests/Updates/SidebarInteractionTest.swift) |
 | Notes and cache refresh | [Detail model](../Latest/Features/ReleaseNotes/ReleaseNotesDetailViewModel.swift), [provider](../Latest/Services/ReleaseNotes/ReleaseNotesProvider.swift), [pipeline](../Latest/Services/ReleaseNotes/ReleaseNotesPipeline.swift) | [Selection races](../Tests/ReleaseNotes/ReleaseNotesDetailViewModelTest.swift), [persistence](../Tests/ReleaseNotes/ReleaseNotesPersistentCacheTest.swift) |
 | Update actions | [AppUpdating](../Latest/Services/Updating/AppUpdating.swift), [queue](../Latest/Services/Updating/UpdateQueue.swift), [detail controls](../Latest/Features/ReleaseNotes/UpdateActionView.swift) | [Commands](../Tests/App/AppDependencyBoundaryTest.swift), [install lifecycle](../Tests/Updating/AppUpdatingBoundaryTest.swift) |
+| Vendor updates | [Routes and validation](VendorUpdates.md), [package checks](../Latest/Platform/InstallHelper/VendorPackage.swift) | [Vendor offers and local preflight](../Tests/Updating/VendorUpdateTest.swift), [helper readiness](../Tests/Updating/InstallHelperTest.swift) |
 
 ## Identity and freshness
 

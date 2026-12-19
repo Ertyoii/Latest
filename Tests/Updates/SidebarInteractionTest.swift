@@ -167,9 +167,7 @@ final class SidebarInteractionTest: XCTestCase {
       )
       throw CocoaError(.coderInvalidValue)
     }
-    host.layoutSubtreeIfNeeded()
-    try await Task.sleep(for: .milliseconds(100))
-    let web = try XCTUnwrap(host.descendant(of: WKWebView.self))
+    let web = try await waitForReleaseNotesWebView(in: window)
     try await waitForWebContent(web, containing: "Offline acceptance fixture")
     func focusReleaseNotes() throws {
       let location = web.convert(NSPoint(x: 40, y: 40), to: nil)

@@ -6,10 +6,12 @@ import Synchronization
 /// Shared download, cancellation and commit lifecycle for vendor installers.
 class DownloadUpdateOperation: UpdateOperation, @unchecked Sendable {
   let app: App.Bundle
+  let offer: (source: App.Source, version: String)?
   private let work = Mutex<Task<Void, Never>?>(nil)
 
-  init(app: App.Bundle) {
+  init(app: App.Bundle, offer: (source: App.Source, version: String)? = nil) {
     self.app = app
+    self.offer = offer
     super.init(appIdentifier: app.identifier)
   }
 
@@ -27,7 +29,15 @@ class DownloadUpdateOperation: UpdateOperation, @unchecked Sendable {
           finish()
         } catch {
           // A late cancellation must never hide an installation or rollback failure.
-          finish(with: error)
+          if let offer {
+            finish(
+              with: VendorUpdateFailure(
+                bundleIdentifier: app.bundleIdentifier, installedVersion: app.version,
+                source: offer.source, target: offer.version,
+                errorDescription: error.localizedDescription))
+          } else {
+            finish(with: error)
+          }
         }
       }
     }
@@ -67,26 +77,52 @@ class DownloadUpdateOperation: UpdateOperation, @unchecked Sendable {
     return archive
   }
 
+  /// Check the selected copy again after the quit prompt. An app may have
+  /// restarted itself or been reopened while a candidate was being verified.
+  func requireClosed() throws {
+    if isApplicationRunning { throw AppDownloadError.applicationStillRunning }
+  }
+
+  private var isApplicationRunning: Bool {
+    NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleIdentifier)
+      .contains(where: {
+        !$0.isTerminated
+          && $0.bundleURL?.standardizedFileURL.path == app.fileURL.standardizedFileURL.path
+      })
+  }
+
   /// Reopen the surviving app after success, rollback, or cancellation after quitting.
   @MainActor
   func withApplicationClosed(_ install: @Sendable () async throws -> Void) async throws {
     try Task.checkCancellation()
-    let running = NSWorkspace.shared.runningApplications.filter {
-      $0.bundleURL?.standardizedFileURL == app.fileURL.standardizedFileURL
+    let initial = NSWorkspace.shared.runningApplications.filter {
+      !$0.isTerminated
+        && $0.bundleURL?.standardizedFileURL.path == app.fileURL.standardizedFileURL.path
     }
-    if !running.isEmpty {
+    if !initial.isEmpty {
       let alert = NSAlert()
-      alert.messageText = "Quit \(app.name) to install its update?"
-      alert.informativeText = "Save your work first. The app will reopen after the update."
-      alert.addButton(withTitle: "Quit and Update")
-      alert.addButton(withTitle: "Cancel")
+      alert.messageText = String.localizedStringWithFormat(
+        NSLocalizedString(
+          "QuitForUpdatePrompt", value: "Quit %@ to install its update?",
+          comment: "Confirm app quit"), app.name)
+      alert.informativeText = NSLocalizedString(
+        "QuitForUpdateMessage",
+        value: "Save your work first. The app will reopen after the update.",
+        comment: "Confirm app quit")
+      alert.addButton(
+        withTitle: NSLocalizedString(
+          "QuitAndUpdate", value: "Quit and Update", comment: "Confirm app quit"))
+      alert.addButton(
+        withTitle: NSLocalizedString(
+          "CancelVendorUpdate", value: "Cancel", comment: "Cancel update"))
       guard alert.runModal() == .alertFirstButtonReturn else { throw CancellationError() }
     }
+    let running = initial.filter { !$0.isTerminated }
     try await ApplicationQuitLifecycle.run(
       terminate: { running.forEach { $0.terminate() } },
       isTerminated: { running.allSatisfy(\.isTerminated) },
       reopen: {
-        guard !running.isEmpty,
+        guard !running.isEmpty, !isApplicationRunning,
           FileManager.default.fileExists(atPath: app.fileURL.path)
         else { return }
         MacApplicationWorkspace.shared.openApplication(at: app.fileURL)

@@ -30,7 +30,11 @@ final class UpdateRepository: Sendable {
     // OpenAI's Codex desktop app was renamed to ChatGPT but remains a separate
     // product from the consumer ChatGPT cask. Name-only matching would assign
     // com.openai.codex the unrelated chatgpt Homebrew version.
-    "com.openai.codex"
+    "com.openai.codex",
+    "com.max-langer.Latest.dev",
+    "com.amazon.SendToKindleUninstaller",
+    "com.amazon.UsbFileManager",
+    "com.logi.pluginservice",
   ]
 
   private static let reusableRepositories = UpdateRepositoryReuseCache()
@@ -333,7 +337,21 @@ private struct EntryMatcher: Sendable {
     else { return nil }
 
     let name = bundle.fileURL.lastPathComponent.lowercased()
+    if name == "samsungmagician.app", bundle.bundleIdentifier == VendorApplication.magician.rawValue
+    {
+      return entriesByName["samsung magician software.app"]?.first {
+        $0.token == "samsung-magician"
+      }
+    }
     guard let entries = entriesByName[name] else { return nil }
+    if name == "blender.app", bundle.bundleIdentifier == VendorApplication.blender.rawValue,
+      let track = StandaloneCask.blenderTrack(bundle.version.versionNumber)
+    {
+      return entries.first {
+        ($0.token == "blender@lts" || $0.token == "blender")
+          && StandaloneCask.blenderTrack($0.version.versionNumber) == track
+      }
+    }
     return Self.preferredEntry(from: entries, for: bundle.bundleIdentifier)
   }
 

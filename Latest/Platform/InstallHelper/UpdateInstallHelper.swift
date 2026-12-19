@@ -12,7 +12,7 @@ import Security
 import ServiceManagement
 import Synchronization
 
-/// Manages the privileged helper daemon used to install App Store updates via XPC.
+/// Manages the privileged helper daemon for App Store and approved vendor packages.
 enum InstallHelper {
 
   // MARK: - Helper Registration
@@ -127,7 +127,7 @@ enum InstallHelper {
     async throws -> URL
   {
     let installedURL = try await readiness.install {
-      try await performInstallation(package, appURL: appURL, receiptData: receiptData)
+      try await performInstallation(package, request: .appStore(appURL, receiptData))
     }
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/mdimport")
@@ -137,7 +137,21 @@ enum InstallHelper {
     return installedURL
   }
 
-  private static func performInstallation(_ package: FileHandle, appURL: URL, receiptData: Data)
+  static func installVendorPackage(
+    _ package: FileHandle, product: VendorPackage, from original: String, to version: String,
+    digest: Data
+  ) async throws -> URL {
+    try await readiness.install {
+      try await performInstallation(package, request: .vendor(product, original, version, digest))
+    }
+  }
+
+  private enum Request: Sendable {
+    case appStore(URL, Data)
+    case vendor(VendorPackage, String, String, Data)
+  }
+
+  private static func performInstallation(_ package: FileHandle, request: Request)
     async throws -> URL
   {
     let connection = NSXPCConnection(
@@ -169,9 +183,7 @@ enum InstallHelper {
         return
       }
 
-      proxy.performInstallation(
-        ofPackage: package, appURL: appURL, receiptData: receiptData
-      ) { installedURL, error in
+      let reply: @Sendable (URL?, Error?) -> Void = { installedURL, error in
         if let error {
           replyGate.resume(with: .failure(error))
         } else if let installedURL {
@@ -179,6 +191,15 @@ enum InstallHelper {
         } else {
           replyGate.resume(with: .failure(LatestError.installHelperCommunicationFailed))
         }
+      }
+      switch request {
+      case .appStore(let appURL, let receiptData):
+        proxy.performInstallation(
+          ofPackage: package, appURL: appURL, receiptData: receiptData, reply: reply)
+      case .vendor(let product, let original, let version, let digest):
+        proxy.installVendorPackage(
+          package, product: product.rawValue, from: original, to: version, digest: digest,
+          reply: reply)
       }
     }
   }

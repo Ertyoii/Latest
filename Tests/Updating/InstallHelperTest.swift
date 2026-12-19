@@ -5,6 +5,25 @@ import XCTest
 @testable import Latest
 
 final class InstallHelperTest: XCTestCase {
+  @MainActor
+  func testVendorAndAppStoreFallbacksKeepTheirOwnDestinations() {
+    let workspace = StubApplicationWorkspace()
+    let presenter = UpdateInstallHelperAlert(
+      helper: HelperRegistrationFixture(), workspace: workspace)
+    let store = URL(string: "macappstore://apps.apple.com/app/id123")!
+    let page = VendorPackage.zoom.fallbackPage
+    for (url, vendor) in [(store, false), (page, true), (page, true)] {
+      presenter.prepare(fallbackURL: url, error: .unavailable("Unavailable"), vendor: vendor) {
+        XCTFail("A fallback must not start an installation.")
+      }
+    }
+    XCTAssertFalse(presenter.primaryTitle.contains("App Store"))
+    presenter.performPrimaryAction()
+    XCTAssertEqual(Set(workspace.openedURLs), [store, page])
+    XCTAssertEqual(workspace.openedURLs.count, 2)
+    XCTAssertFalse(presenter.isPresented)
+  }
+
   func testHelperReplyGateResumesContinuationOnlyOnce() async throws {
     let expected = URL(fileURLWithPath: "/Applications/Updated.app")
     let installed = try await withCheckedThrowingContinuation {

@@ -33,7 +33,15 @@ struct ReleaseNotesDetailView: View {
       app: detailViewModel.app,
       contentState: detailViewModel.contentState,
       showsSupportStatus: updatesViewModel.showsSupportStatus,
-      updating: updatesViewModel.updating
+      updating: updatesViewModel.updating,
+      components: detailViewModel.app.map { updatesViewModel.snapshot.components(of: $0) } ?? [],
+      componentAction: { component in
+        if component.bundleIdentifier == "com.amazon.UsbFileManager" {
+          updatesViewModel.open(component)
+        } else {
+          updatesViewModel.revealInFinder(component)
+        }
+      }
     )
     .task(
       id: Selection(
@@ -67,18 +75,23 @@ struct ReleaseNotesDetailSurface: View {
   let contentState: ReleaseNotesDetailContentState
   var showsSupportStatus = true
   var updating: any AppUpdating = AppUpdateService.shared
+  let components: [App]
+  let componentAction: (App) -> Void
   // SwiftUI compares stored view inputs using App equality. Object identity
   // keeps equal-version source/action refreshes from skipping this surface.
   private let appIdentity: ObjectIdentifier?
 
   init(
     app: App?, contentState: ReleaseNotesDetailContentState, showsSupportStatus: Bool = true,
-    updating: any AppUpdating = AppUpdateService.shared
+    updating: any AppUpdating = AppUpdateService.shared,
+    components: [App] = [], componentAction: @escaping (App) -> Void = { _ in }
   ) {
     self.app = app
     self.contentState = contentState
     self.showsSupportStatus = showsSupportStatus
     self.updating = updating
+    self.components = components
+    self.componentAction = componentAction
     appIdentity = app.map(ObjectIdentifier.init)
   }
 
@@ -87,7 +100,11 @@ struct ReleaseNotesDetailSurface: View {
       if let app {
         ReleaseNotesHeaderView(
           app: app, showsSupportStatus: showsSupportStatus, updating: updating)
-
+        if !components.isEmpty {
+          CompanionAppsView(components: components, action: componentAction)
+            .id(app.identifier)
+          Divider()
+        }
       }
       content
     }
@@ -119,6 +136,45 @@ struct ReleaseNotesDetailSurface: View {
   private var displayedText: ReleaseNotesContent? {
     if case .text(let text) = contentState { return text }
     return nil
+  }
+}
+
+private struct CompanionAppsView: View {
+  let components: [App]
+  let action: (App) -> Void
+
+  var body: some View {
+    DisclosureGroup {
+      ForEach(components, id: \.identifier) { component in
+        HStack {
+          Text(verbatim: component.name)
+            .lineLimit(1)
+          Text(verbatim: component.version.versionNumber ?? component.version.buildNumber ?? "")
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+          Spacer()
+          Button(
+            component.bundleIdentifier == "com.amazon.UsbFileManager"
+              ? NSLocalizedString("OpenAction", comment: "Open an app")
+              : NSLocalizedString(
+                "RevealComponent", value: "Show in Finder",
+                comment: "Reveal component without launching it")
+          ) { action(component) }
+          .controlSize(.small)
+        }
+        .padding(.top, 4)
+      }
+    } label: {
+      Text(
+        NSLocalizedString(
+          "CompanionApps", value: "Related components", comment: "Apps installed with this product")
+      )
+      .fontWeight(.medium)
+    }
+    .font(.callout)
+    .padding(.horizontal, VisualMetrics.detailHeaderHorizontalPadding)
+    .padding(.vertical, 8)
+    .accessibilityIdentifier("release-notes.components")
   }
 }
 
@@ -195,7 +251,9 @@ private struct ReleaseNotesHeaderControls: View {
       .overlay(alignment: .topLeading) {
         GeometryReader { geometry in
           Group {
-            if app.bundle.source == .appStore, let status = action.presentation.activityStatus {
+            if app.usesBuiltInUpdater || app.source == .guidedInstaller,
+              let status = action.presentation.activityStatus
+            {
               Text(verbatim: status)
                 .monospacedDigit()
                 .accessibilityIdentifier("update.activity-status")

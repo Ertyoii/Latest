@@ -21,7 +21,7 @@ final class UpdatesListViewModel {
   private(set) var searchQuery = ""
   private var counts: AvailableUpdateCounts
   @ObservationIgnored private var badgeCount: Int?
-  var hasUpdatesAvailable: Bool { counts.builtIn > 0 }
+  var hasUpdatesAvailable: Bool { counts.bulk > 0 }
 
   // App equality omits remote metadata. Compare identity when changing selection.
   private struct Selection {
@@ -194,6 +194,12 @@ final class UpdatesListViewModel {
   }
 
   private func maintainSelectionAfterSnapshotChange() {
+    if let selectedApp, let parent = snapshot.parent(of: selectedApp),
+      snapshot.firstIndex(of: parent) != nil
+    {
+      setSelection(parent, keyboard: isKeyboardSelection)
+      return
+    }
     if let selectedApp,
       snapshot.firstIndex(of: selectedApp) != nil
     {

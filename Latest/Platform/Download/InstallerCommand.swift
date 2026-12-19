@@ -5,7 +5,7 @@ import Synchronization
 enum InstallerCommand {
   static func run(
     _ executable: String, _ arguments: [String], cancellable: Bool = true,
-    timeout: Duration = .seconds(300)
+    timeout: Duration = .seconds(300), environment: [String: String]? = nil
   ) async throws -> String {
     if cancellable { try Task.checkCancellation() }
     let process = Process()
@@ -18,6 +18,7 @@ enum InstallerCommand {
     defer { try? handle.close() }
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
+    if let environment { process.environment = environment }
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = handle
     process.standardError = handle

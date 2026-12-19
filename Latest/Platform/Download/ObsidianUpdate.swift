@@ -69,17 +69,26 @@ enum ObsidianUpdate {
     let compatible = try installerIsCompatible(bundle, with: release)
     let canInstall = compatible && !release.isEarlyAccess
     let action: App.Update.Action
-    if canInstall {
+    let source: App.Source
+    if compatible,
+      let staged = StagedAppUpdate.available(for: bundle, vendor: .obsidian, version: version)
+    {
+      action = staged.action
+      source = .restart
+    } else if canInstall {
+      source = .directDownload
       action = .builtIn { app in
         UpdateQueue.shared.addOperation(ObsidianUpdateOperation(app: app, release: release))
       }
     } else if release.isEarlyAccess && compatible {
+      source = .vendor
       // Catalyst downloads require Obsidian's authenticated session. Keep its
       // credentials in Obsidian and let its own updater download these releases.
       action = .external(label: bundle.name) { app in
         Task { @MainActor in MacApplicationWorkspace.shared.openApplication(at: app.fileURL) }
       }
     } else {
+      source = .vendor
       action = .external(label: "Obsidian Installer") { _ in
         Task { @MainActor in
           MacApplicationWorkspace.shared.open(URL(string: "https://obsidian.md/download")!)
@@ -88,7 +97,7 @@ enum ObsidianUpdate {
     }
     return App.Update(
       app: bundle, remoteVersion: version, minimumOSVersion: nil,
-      source: canInstall ? .directDownload : .vendor, date: nil,
+      source: source, date: nil,
       releaseNotes: ReleaseNotesSourceCatalog.releaseNotes(for: bundle, remoteVersion: version),
       updateAction: action)
   }
@@ -126,7 +135,7 @@ final class ObsidianUpdateOperation: DownloadUpdateOperation, @unchecked Sendabl
 
   init(app: App.Bundle, release: ObsidianUpdate.Release) {
     self.release = release
-    super.init(app: app)
+    super.init(app: app, offer: (.directDownload, release.latestVersion))
   }
 
   override func performUpdate() async throws {
@@ -169,6 +178,7 @@ final class ObsidianUpdateOperation: DownloadUpdateOperation, @unchecked Sendabl
         current.version.comparisonForUpdate(to: version) == .older,
         try ObsidianUpdate.installerIsCompatible(current, with: release)
       else { throw AppDownloadError.versionMismatch }
+      try requireClosed()
       try beginCommit()
       progressState = .installing
       // Replace a partial same-name payload too; the previous usable version stays intact.

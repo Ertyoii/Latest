@@ -19,9 +19,14 @@ enum AppDownloadSource: Sendable {
     // Discord's native updater owns a separate host-version database and cached
     // bundles. Replacing only /Applications can make it restore an older host.
     // The Homebrew checker opens unsupported standalone apps in their own updater.
-    guard let token, casks[bundle.bundleIdentifier] == token,
+    guard let token,
       FileManager.default.isWritableFile(atPath: bundle.fileURL.deletingLastPathComponent().path)
     else { return nil }
+    if let cask = StandaloneCask(rawValue: token) {
+      guard cask.supports(bundle), cask.ownership(of: bundle) == .standalone else { return nil }
+    } else if casks[bundle.bundleIdentifier] != token {
+      return nil
+    }
     return .homebrew(token)
   }
 
@@ -75,22 +80,9 @@ struct AppDownloadRelease: Sendable {
   let appPath: String
 
   init(data: Data, source: AppDownloadSource, platform: String = Self.platform) throws {
-    guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      throw AppDownloadError.invalidMetadata
-    }
+    let object = try Self.record(data, platform: platform)
     switch source {
-    case .homebrew:
-      if let variants = object["variations"] {
-        guard let platforms = variants as? [String: Any] else {
-          throw AppDownloadError.invalidMetadata
-        }
-        if let selected = platforms[platform] {
-          guard let variation = selected as? [String: Any] else {
-            throw AppDownloadError.invalidMetadata
-          }
-          object.merge(variation) { _, new in new }
-        }
-      }
+    case .homebrew(let token):
       guard let hash = object["sha256"] as? String,
         hash == "no_check" || SHA256Hex.isValid(hash),
         let artifacts = object["artifacts"] as? [[String: Any]],
@@ -99,6 +91,11 @@ struct AppDownloadRelease: Sendable {
       let paths = artifacts.compactMap { ($0["app"] as? [Any])?.first as? String }
       guard paths.count == 1, let path = paths.first, Self.isSafeAppPath(path)
       else { throw AppDownloadError.invalidMetadata }
+      if let cask = StandaloneCask(rawValue: token) {
+        guard object["token"] as? String == token, path == cask.appName, hash != "no_check" else {
+          throw AppDownloadError.invalidMetadata
+        }
+      }
       sha256 = hash == "no_check" ? nil : hash.lowercased()
       appPath = path
     case .delta:
@@ -112,9 +109,32 @@ struct AppDownloadRelease: Sendable {
       url.isHTTPSWithoutCredentials,
       ["dmg", "zip"].contains(url.pathExtension.lowercased())
     else { throw AppDownloadError.invalidMetadata }
+    if case .homebrew(let token) = source, let cask = StandaloneCask(rawValue: token),
+      !cask.acceptsURL(url)
+    {
+      throw AppDownloadError.invalidMetadata
+    }
     version = VersionParser.parse(combinedVersionNumber: rawVersion)
     guard !version.isEmpty else { throw AppDownloadError.invalidMetadata }
     self.url = url
+  }
+
+  static func record(_ data: Data, platform: String = Self.platform) throws -> [String: Any] {
+    guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw AppDownloadError.invalidMetadata
+    }
+    if let variants = object["variations"] {
+      guard let platforms = variants as? [String: Any] else {
+        throw AppDownloadError.invalidMetadata
+      }
+      if let selected = platforms[platform] {
+        guard let variation = selected as? [String: Any] else {
+          throw AppDownloadError.invalidMetadata
+        }
+        object.merge(variation) { _, new in new }
+      }
+    }
+    return object
   }
 
   #if arch(arm64)

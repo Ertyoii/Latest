@@ -30,18 +30,34 @@ extension NSView {
 }
 
 @MainActor
-func settledWindowBitmap(_ window: NSWindow) async throws -> NSBitmapImageRep {
+func settledWindowBitmap(_ window: NSWindow, crop: CGRect? = nil) async throws -> NSBitmapImageRep {
   var previous: Data?
   var stableFrames = 0
   for _ in 0..<100 {
-    let bitmap = try await captureWindowBitmap(window)
+    var bitmap = try await captureWindowBitmap(window)
+    if let crop {
+      bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(bitmap.cgImage?.cropping(to: crop)))
+    }
     let pixels = try rgba(bitmap)
     stableFrames = pixels == previous ? stableFrames + 1 : 0
     if stableFrames >= 5 { return bitmap }
     previous = pixels
     try await Task.sleep(for: .milliseconds(50))
   }
+  XCTFail("Captured pixels did not settle after 100 frames")
   throw CocoaError(.coderInvalidValue)
+}
+
+@MainActor
+func waitForReleaseNotesWebView(in window: NSWindow) async throws -> WKWebView {
+  let deadline = ContinuousClock.now + .seconds(5)
+  while ContinuousClock.now < deadline {
+    window.layoutIfNeeded()
+    if let web = window.contentView?.descendant(of: WKWebView.self) { return web }
+    try await Task.sleep(for: .milliseconds(20))
+  }
+  return try XCTUnwrap(
+    window.contentView?.descendant(of: WKWebView.self), "Release notes did not appear")
 }
 
 @MainActor
