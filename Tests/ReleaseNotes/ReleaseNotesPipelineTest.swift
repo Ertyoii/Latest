@@ -143,17 +143,17 @@ final class ReleaseNotesPipelineTest: XCTestCase {
   }
 
   func testOversizedResponseDoesNotEvictOtherGitHubNotes() async throws {
-    let cache = ReleaseNotesGitHubCache()
+    let cache = ReleaseNotesResponseCache<Data>()
     let url = URL(string: "https://example.invalid/release")!
     let largeURL = URL(string: "https://example.invalid/large")!
-    _ = try await cache.data(for: url) { Data([1]) }
-    _ = try await cache.data(for: largeURL) { Data(count: 8 * 1_024 * 1_024 + 1) }
-    let small = try await cache.data(for: url) {
+    _ = try await cache.value(for: url) { Data([1]) }
+    _ = try await cache.value(for: largeURL) { Data(count: 8 * 1_024 * 1_024 + 1) }
+    let small = try await cache.value(for: url) {
       XCTFail("Oversized data must not flush useful hits")
       return Data()
     }
     XCTAssertEqual(small, Data([1]))
-    let retried = try await cache.data(for: largeURL) { Data([2]) }
+    let retried = try await cache.value(for: largeURL) { Data([2]) }
     XCTAssertEqual(retried, Data([2]))
   }
 
@@ -216,8 +216,8 @@ final class ReleaseNotesPipelineTest: XCTestCase {
 
   func testCancelledCacheReaderReturnsBeforeSharedFetchCompletes() async throws {
     for useGitHubCache in [false, true] {
-      let htmlCache = ReleaseNotesHTMLCache()
-      let gitHubCache = ReleaseNotesGitHubCache()
+      let htmlCache = ReleaseNotesResponseCache<String>()
+      let gitHubCache = ReleaseNotesResponseCache<Data>()
       let url = URL(string: "https://example.invalid/shared")!
       let started = expectation(description: "Shared loader started")
       let cancelled = expectation(description: "Cancelled reader released")
@@ -230,9 +230,9 @@ final class ReleaseNotesPipelineTest: XCTestCase {
       let reader = Task {
         do {
           if useGitHubCache {
-            _ = try await gitHubCache.data(for: url) { Data(try await loader().utf8) }
+            _ = try await gitHubCache.value(for: url) { Data(try await loader().utf8) }
           } else {
-            _ = try await htmlCache.html(for: url, loader: loader)
+            _ = try await htmlCache.value(for: url, loader: loader)
           }
           XCTFail("Cancelled reader must throw")
         } catch { XCTAssertTrue(error is CancellationError) }
@@ -246,13 +246,13 @@ final class ReleaseNotesPipelineTest: XCTestCase {
       gate.continuation.yield(())
       gate.continuation.finish()
       if useGitHubCache {
-        let data = try await gitHubCache.data(for: url) {
+        let data = try await gitHubCache.value(for: url) {
           XCTFail("Cancellation must not discard a shared fetch")
           return Data()
         }
         XCTAssertEqual(String(decoding: data, as: UTF8.self), "Shared release notes")
       } else {
-        let html = try await htmlCache.html(for: url) {
+        let html = try await htmlCache.value(for: url) {
           XCTFail("Cancellation must not discard a shared fetch")
           return ""
         }
@@ -265,37 +265,45 @@ final class ReleaseNotesPipelineTest: XCTestCase {
   func testHTMLCacheDoesNotCacheCancellation() async throws {
     let cancellations: [any Error] = [CancellationError(), URLError(.cancelled)]
     for cancellation in cancellations {
-      let cache = ReleaseNotesHTMLCache()
+      let cache = ReleaseNotesResponseCache<String>()
       let url = URL(string: "https://example.com/cancelled")!
-      await XCTAssertThrowsErrorAsync(try await cache.html(for: url) { throw cancellation }) {
+      await XCTAssertThrowsErrorAsync(try await cache.value(for: url) { throw cancellation }) {
         XCTAssertTrue($0 is CancellationError || ($0 as? URLError)?.code == .cancelled)
       }
-      let recovered = try await cache.html(for: url) { "Recovered release notes" }
+      let recovered = try await cache.value(for: url) { "Recovered release notes" }
       XCTAssertEqual(recovered, "Recovered release notes")
     }
   }
 
+  private var editor: App {
+    let bundle = App.Bundle(
+      version: Version(versionNumber: "2.0", buildNumber: nil), name: "Editor",
+      bundleIdentifier: "example.editor", fileURL: URL(filePath: "/tmp/Editor.app"),
+      source: .sparkle)
+    return App(bundle: bundle, update: nil, isIgnored: false)
+  }
+
   func testPipelinePreservesSelectedSourceAndRequestedVersion() async throws {
-    let context = ReleaseNotesContext(bundleIdentifier: "com.example.App", remoteVersion: "2.0")
-    let candidate = ReleaseNotesCandidate(
-      markup: """
-        # 2.0
-        - Fixed crashes when opening large documents and improved editor performance.
-        # 1.0
-        - Added an older feature that belongs to the previous release.
-        """, baseURL: nil, provenance: .changelog)
-    let resolved = try await ReleaseNotesPipeline().resolve(candidate, for: context).get()
-    XCTAssertEqual(resolved.provenance, .changelog)
+    let history = """
+      # 2.0
+      - Fixed crashes when opening large documents and improved editor performance.
+      # 1.0
+      - Added an older feature that belongs to the previous release.
+      """
+    let resolved = try await ReleaseNotesPipeline(remote: .shared).resolve(
+      .html(string: history), fallback: nil, for: editor
+    ).get()
+    XCTAssertEqual(resolved.provenance, .sparkleEmbedded)
     XCTAssertEqual(resolved.quality, .genuine)
     XCTAssertTrue(resolved.content.string.contains("Fixed crashes"))
     XCTAssertFalse(resolved.content.string.contains("older feature"))
   }
 
   func testHTMLCacheReusesSuccessAndUnusableTextFailure() async throws {
-    let cache = ReleaseNotesHTMLCache()
+    let cache = ReleaseNotesResponseCache<String>()
     let url = URL(string: "https://example.com/success")!
-    _ = try await cache.html(for: url) { "Cached release notes" }
-    let cached = try await cache.html(for: url) {
+    _ = try await cache.value(for: url) { "Cached release notes" }
+    let cached = try await cache.value(for: url) {
       XCTFail("A cache hit must not fetch again")
       return "Unexpected replacement"
     }
@@ -303,22 +311,24 @@ final class ReleaseNotesPipelineTest: XCTestCase {
 
     let unusableURL = URL(string: "https://example.com/unusable")!
     await XCTAssertThrowsErrorAsync(
-      try await cache.html(for: unusableURL) { throw FetchHTMLError.unusableText }
+      try await cache.value(for: unusableURL) { throw FetchHTMLError.unusableText }
     ) { XCTAssertEqual($0 as? FetchHTMLError, .unusableText) }
     await XCTAssertThrowsErrorAsync(
-      try await cache.html(for: unusableURL) {
+      try await cache.value(for: unusableURL) {
         XCTFail("Unusable responses should retain their negative cache")
         return "Unexpected replacement"
       }
     ) { XCTAssertEqual($0 as? FetchHTMLError, .unusableText) }
   }
 
-  func testPipelineRejectsEmptyContentBeforeRendering() async {
-    let context = ReleaseNotesContext(bundleIdentifier: "com.example.App", remoteVersion: "2")
-    let candidate = ReleaseNotesCandidate(markup: " \n", baseURL: nil, provenance: .changelog)
-    let result = await ReleaseNotesPipeline().resolve(candidate, for: context)
-    XCTAssertThrowsError(try result.get()) {
-      XCTAssertEqual($0 as? ReleaseNotesCandidateRejection, .empty)
+  func testPipelineRejectsEmptyBinaryAndOversizedEmbeddedContent() async {
+    let pipeline = ReleaseNotesPipeline(remote: .shared)
+    for markup in [
+      " \n", String(repeating: "\0", count: 64),
+      String(repeating: "x", count: ReleaseNotesFetcher.maximumMarkupSize + 1),
+    ] {
+      let result = await pipeline.resolve(.html(string: markup), fallback: nil, for: editor)
+      XCTAssertThrowsError(try result.get())
     }
   }
 
@@ -395,44 +405,21 @@ final class ReleaseNotesPipelineTest: XCTestCase {
     XCTAssertFalse(text.contains("Older fix"))
   }
 
-  func testReleaseNotesCandidateScorerRejectsWrongIdentityVersionPlatformAndSize() {
-    let scorer = ReleaseNotesCandidateScorer(maximumMarkupSize: 32)
-    let context = ReleaseNotesContext(bundleIdentifier: "dev.zed.Zed", remoteVersion: "1.11.3")
+  func testPipelineChoosesGenuineNotesOverMetadataAndPreservesMetadataIfUnavailable() async throws {
+    let pipeline = ReleaseNotesPipeline(remote: .shared)
+    let metadata = App.Update.ReleaseNotes.genericMetadata(
+      string: "Editor 2.0 is available from Homebrew.")
+    let fallback = App.Update.ReleaseNotes.html(
+      string: "Fixed a crash when opening large documents.")
+    let resolved = try await pipeline.resolve(metadata, fallback: fallback, for: editor).get()
+    XCTAssertEqual(resolved.quality, .genuine)
+    XCTAssertTrue(resolved.content.string.contains("Fixed a crash"))
 
-    XCTAssertThrowsError(
-      try scorer.quality(
-        of: ReleaseNotesCandidate(
-          markup: "Useful fixes for editors.", baseURL: nil, provenance: .changelog,
-          declaredAppIdentifiers: ["com.example.Other"]
-        ), for: context)
-    ) { XCTAssertEqual($0 as? ReleaseNotesCandidateRejection, .wrongApplication) }
-    XCTAssertThrowsError(
-      try scorer.quality(
-        of: ReleaseNotesCandidate(
-          markup: "Useful fixes for editors.", baseURL: nil, provenance: .changelog,
-          declaredVersion: "1.12.0"
-        ), for: context)
-    ) { XCTAssertEqual($0 as? ReleaseNotesCandidateRejection, .wrongVersion) }
-    XCTAssertThrowsError(
-      try scorer.quality(
-        of: ReleaseNotesCandidate(
-          markup: "Useful fixes for editors.", baseURL: nil, provenance: .changelog,
-          declaredPlatforms: ["iOS"]
-        ), for: context)
-    ) { XCTAssertEqual($0 as? ReleaseNotesCandidateRejection, .wrongPlatform) }
-    XCTAssertThrowsError(
-      try scorer.quality(
-        of: ReleaseNotesCandidate(
-          markup: String(repeating: "x", count: 33), baseURL: nil, provenance: .changelog
-        ), for: context)
-    ) { XCTAssertEqual($0 as? ReleaseNotesCandidateRejection, .oversized) }
-  }
-
-  func testGenericHomebrewMetadataHasDistinctQualityAndProvenance() {
-    let releaseNotes = App.Update.ReleaseNotes.genericMetadata(
-      string: "Example 1.1 is available from Homebrew.")
-    XCTAssertEqual(releaseNotes.qualityHint, .genericMetadata)
-    XCTAssertEqual(releaseNotes.provenance, .homebrewMetadata)
+    let degraded = try await pipeline.resolve(metadata, fallback: .html(string: ""), for: editor)
+      .get()
+    XCTAssertEqual(degraded.quality, .genericMetadata)
+    XCTAssertEqual(degraded.provenance, .homebrewMetadata)
+    XCTAssertTrue(degraded.content.string.contains("Homebrew"))
   }
 
   func testReleaseNotesFetcherRejectsMalformedAndOversizedContent() async throws {

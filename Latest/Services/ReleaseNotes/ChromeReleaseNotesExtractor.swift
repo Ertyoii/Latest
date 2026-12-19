@@ -133,9 +133,7 @@ enum ChromeReleaseNotesExtractor {
   private static func lineMatchesChromeVersion(
     _ line: String, version: String?, candidates: [String]
   ) -> Bool {
-    if candidates.contains(where: { candidate in
-      line.range(of: candidate, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-    }) {
+    if ReleaseNotesMarkup.lineContainsVersionCandidate(line, candidates: candidates) {
       return true
     }
 

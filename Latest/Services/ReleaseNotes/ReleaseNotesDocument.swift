@@ -82,6 +82,7 @@ enum ReleaseNotesDocument {
         let body = (child.children ?? []).map {
           markdown($0, baseURL: baseURL, listDepth: listDepth + 1)
         }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { continue }
         let marker = tag == "ol" ? "\(ordinal). " : "- "
         let lines = body.components(separatedBy: .newlines)
         result += indentation + marker + (lines.first ?? "") + "\n"
@@ -98,6 +99,7 @@ enum ReleaseNotesDocument {
         let text = markdown(child, baseURL: baseURL, listDepth: listDepth)
         return child.name?.lowercased() == "span" ? " " + text + " " : text
       }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !heading.isEmpty else { return "" }
       return "\n\n" + String(repeating: "#", count: level) + " "
         + heading.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression) + "\n\n"
     }
@@ -113,15 +115,28 @@ enum ReleaseNotesDocument {
     }
     switch tag {
     case "br": return "  \n"
-    case "p": return listDepth > 0 ? trimmed + "\n" : "\n\n" + trimmed + "\n\n"
-    case "div", "section", "article", "main", "header", "tr", "dl": return "\n\n" + trimmed + "\n\n"
+    case "p", "div", "section", "article", "main", "header", "tr", "dl":
+      return "\n\n" + trimmed + "\n\n"
     case "td", "th", "dt", "dd": return trimmed + "\n"
     case "strong", "b": return inline("**", "**")
     case "em", "i": return inline("*", "*")
-    case "span": return body
+    case "summary": return trimmed.isEmpty ? "" : "\n\n### " + trimmed + "\n\n"
+    case "span":
+      switch element.attribute(forName: "class")?.stringValue {
+      case "badge": return " " + trimmed + " "
+      case "changelog-fold-count": return ""
+      default: return body
+      }
     case "a":
-      guard !trimmed.isEmpty, let href = element.attribute(forName: "href")?.stringValue,
-        let url = ReleaseNotesContent.externalURL(URL(string: href, relativeTo: baseURL))
+      guard !trimmed.isEmpty, let href = element.attribute(forName: "href")?.stringValue else {
+        return body
+      }
+      // Documentation generators add icon-only permalinks to headings and tables.
+      if href.hasPrefix("#") {
+        if !trimmed.contains(where: { $0.isLetter || $0.isNumber }) { return "" }
+        if element.attribute(forName: "class")?.stringValue == "hash-link" { return body }
+      }
+      guard let url = ReleaseNotesContent.externalURL(URL(string: href, relativeTo: baseURL))
       else { return body }
       return inline("[", "](" + url.absoluteString.replacingOccurrences(of: " ", with: "%20") + ")")
     case "hr": return "\n\n"

@@ -7,15 +7,17 @@
 body { margin: 0; padding: 14px 20px; font: 13px/1.6 -apple-system, sans-serif;
   color: CanvasText; background: transparent; overflow-wrap: anywhere; }
 main { white-space: pre-wrap; }
+main > span { display: inline-block; vertical-align: top; box-sizing: border-box; width: 100%; }
+.heading { padding-block-start: 6px; }
 a { color: -apple-system-blue; }
 code { font-family: ui-monospace, monospace; font-size: 12px; }
 </style></head><body><main aria-label="Release Notes"><strong>Release 2.0</strong>
 <strong>Bold</strong> <em>italic</em> <em><strong>both</strong></em> <code>code</code> <s>removed</s> <a href="https://example.com/releases/notes">link</a>
-• First item
-• Nested item
-• Second item
-1. Ordered
-2. More
+<span style="padding-inline-start:10px;text-indent:-10px">• First item</span>
+<span style="padding-inline-start:26px;text-indent:-10px">• Nested item</span>
+<span style="padding-inline-start:10px;text-indent:-10px">• Second item</span>
+<span style="padding-inline-start:14px;text-indent:-14px">1. Ordered</span>
+<span style="padding-inline-start:14px;text-indent:-14px">2. More</span>
 <code>let x = 1
 print(x)
 </code>

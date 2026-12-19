@@ -13,13 +13,31 @@ import WebKit
 final class WebContentLoader: NSObject {
   private let maximumMarkupSize: Int
 
-  init(maximumMarkupSize: Int = ReleaseNotesCandidateScorer.maximumMarkupSize) {
+  init(maximumMarkupSize: Int = ReleaseNotesFetcher.maximumMarkupSize) {
     self.maximumMarkupSize = maximumMarkupSize
   }
 
   deinit {
     pendingContentUpdateTask?.cancel()
     loadTimeoutTask?.cancel()
+  }
+
+  /// Each awaiting task owns a single navigation. Cancellation retires its
+  /// continuation through the same path as navigation errors and timeouts.
+  static func content(
+    from url: URL, extractContent: (@Sendable (String) async -> String?)? = nil
+  ) async throws -> String {
+    let loader = WebContentLoader()
+    return try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      return try await withCheckedThrowingContinuation { continuation in
+        loader.load(from: url, extractContent: extractContent) { continuation.resume(with: $0) }
+      }
+    } onCancel: {
+      Task { @MainActor in
+        loader.finish(.failure(CancellationError()), for: loader.currentLoadID)
+      }
+    }
   }
 
   /// Loads contents for the given URL.
@@ -106,8 +124,9 @@ final class WebContentLoader: NSObject {
     config.userContentController.add(
       MessageHandler(loader: self), contentWorld: .defaultClient, name: "updateHandler")
 
-    // Setup web view
-    let webView = WKWebView(frame: .zero, configuration: config)
+    // Responsive pages may never mount their article in a zero-sized viewport.
+    let webView = WKWebView(
+      frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
     webView.navigationDelegate = self
 
     return webView

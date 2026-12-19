@@ -41,6 +41,7 @@ struct ReleaseNotesSourceDefinition: Codable, Equatable, Sendable {
   let homebrewTokens: [String]
   let kind: Kind
   let urlTemplate: String?
+  let archives: [String: String]?
   let versionPrefix: VersionPrefix?
   let knownFallbackKey: String?
   let allowsLatestFallback: Bool?
@@ -51,6 +52,7 @@ struct ReleaseNotesSourceDefinition: Codable, Equatable, Sendable {
     case homebrewTokens
     case kind
     case urlTemplate
+    case archives
     case versionPrefix
     case knownFallbackKey
     case allowsLatestFallback
@@ -62,6 +64,7 @@ struct ReleaseNotesSourceDefinition: Codable, Equatable, Sendable {
     homebrewTokens: [String],
     kind: Kind,
     urlTemplate: String?,
+    archives: [String: String]? = nil,
     versionPrefix: VersionPrefix?,
     knownFallbackKey: String?,
     allowsLatestFallback: Bool?,
@@ -71,6 +74,7 @@ struct ReleaseNotesSourceDefinition: Codable, Equatable, Sendable {
     self.homebrewTokens = homebrewTokens
     self.kind = kind
     self.urlTemplate = urlTemplate
+    self.archives = archives
     self.versionPrefix = versionPrefix
     self.knownFallbackKey = knownFallbackKey
     self.allowsLatestFallback = allowsLatestFallback
@@ -86,21 +90,23 @@ struct ReleaseNotesSourceDefinition: Codable, Equatable, Sendable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    keys = try container.decodeIfPresent([String].self, forKey: .keys) ?? []
-    homebrewTokens = try container.decodeIfPresent([String].self, forKey: .homebrewTokens) ?? []
-    kind = try container.decode(Kind.self, forKey: .kind)
-    urlTemplate = try container.decodeIfPresent(String.self, forKey: .urlTemplate)
-    versionPrefix = try container.decodeIfPresent(VersionPrefix.self, forKey: .versionPrefix)
-    knownFallbackKey = try container.decodeIfPresent(String.self, forKey: .knownFallbackKey)
-    allowsLatestFallback = try container.decodeIfPresent(Bool.self, forKey: .allowsLatestFallback)
-    capabilities =
-      try container.decodeIfPresent(Set<Capability>.self, forKey: .capabilities)
-      ?? Self.legacyCapabilities(
-        kind: kind,
-        versionPrefix: versionPrefix,
-        knownFallbackKey: knownFallbackKey,
-        allowsLatestFallback: allowsLatestFallback
-      )
+    try self.init(
+      keys: container.decodeIfPresent([String].self, forKey: .keys) ?? [],
+      homebrewTokens: container.decodeIfPresent([String].self, forKey: .homebrewTokens) ?? [],
+      kind: container.decode(Kind.self, forKey: .kind),
+      urlTemplate: container.decodeIfPresent(String.self, forKey: .urlTemplate),
+      archives: container.decodeIfPresent([String: String].self, forKey: .archives),
+      versionPrefix: container.decodeIfPresent(VersionPrefix.self, forKey: .versionPrefix),
+      knownFallbackKey: container.decodeIfPresent(String.self, forKey: .knownFallbackKey),
+      allowsLatestFallback: container.decodeIfPresent(Bool.self, forKey: .allowsLatestFallback),
+      capabilities: container.decodeIfPresent(Set<Capability>.self, forKey: .capabilities))
+  }
+
+  func url(for version: String?) -> URL? {
+    guard !capabilities.contains(.disabled), let urlTemplate else { return nil }
+    let major = version?.split(separator: ".", maxSplits: 1).first.map(String.init)
+    let template = major.flatMap { archives?[$0] } ?? urlTemplate
+    return ReleaseNotesCatalogCodec.expandedURL(template, version: version)
   }
 
   func encode(to encoder: Encoder) throws {
@@ -109,6 +115,7 @@ struct ReleaseNotesSourceDefinition: Codable, Equatable, Sendable {
     try container.encode(homebrewTokens, forKey: .homebrewTokens)
     try container.encode(kind, forKey: .kind)
     try container.encodeIfPresent(urlTemplate, forKey: .urlTemplate)
+    try container.encodeIfPresent(archives, forKey: .archives)
     try container.encodeIfPresent(versionPrefix, forKey: .versionPrefix)
     try container.encodeIfPresent(knownFallbackKey, forKey: .knownFallbackKey)
     try container.encodeIfPresent(allowsLatestFallback, forKey: .allowsLatestFallback)
@@ -224,12 +231,13 @@ enum ReleaseNotesCatalogCodec {
         throw ReleaseNotesCatalogValidationError.invalidCapabilityCombination
       }
       if definition.capabilities.contains(.disabled) {
-        guard definition.urlTemplate == nil else {
+        guard definition.urlTemplate == nil, definition.archives == nil else {
           throw ReleaseNotesCatalogValidationError.invalidCapabilityCombination
         }
       } else {
         guard let template = definition.urlTemplate,
-          isSafeURLTemplate(template)
+          isSafeURLTemplate(template),
+          definition.archives?.values.allSatisfy(isSafeURLTemplate) != false
         else {
           throw ReleaseNotesCatalogValidationError.invalidURLTemplate
         }
@@ -244,33 +252,12 @@ enum ReleaseNotesCatalogCodec {
     }
   }
 
-  private static func normalizedKey(_ value: String) -> String {
+  static func normalizedKey(_ value: String) -> String {
     value.lowercased().filter { $0.isLetter || $0.isNumber }
   }
 
   private static func isSafeURLTemplate(_ template: String) -> Bool {
-    guard template.count <= 2_048,
-      template.lowercased().hasPrefix("https://")
-    else {
-      return false
-    }
-    let expanded =
-      template
-      .replacingOccurrences(of: "{version}", with: "1.2.3")
-      .replacingOccurrences(of: "{version-dashes}", with: "1-2-3")
-      .replacingOccurrences(of: "{major}", with: "1")
-      .replacingOccurrences(of: "{major-minor}", with: "1.2")
-      .replacingOccurrences(of: "{major-minor-dashes}", with: "1-2")
-      .replacingOccurrences(of: "{major-minor-underscores}", with: "1_2")
-    guard let components = URLComponents(string: expanded),
-      components.scheme?.lowercased() == "https",
-      components.host != nil,
-      components.user == nil,
-      components.password == nil
-    else {
-      return false
-    }
-    return true
+    template.count <= 2_048 && expandedURL(template, version: "1.2.3") != nil
   }
 }
 

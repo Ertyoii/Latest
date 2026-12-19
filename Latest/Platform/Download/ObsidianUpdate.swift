@@ -84,16 +84,10 @@ enum ObsidianUpdate {
       source = .vendorDownload
       // Catalyst downloads require Obsidian's authenticated session. Keep its
       // credentials in Obsidian and let its own updater download these releases.
-      action = .external(label: bundle.name) { app in
-        Task { @MainActor in MacApplicationWorkspace.shared.openApplication(at: app.fileURL) }
-      }
+      action = .openApplication(named: bundle.name)
     } else {
       source = .vendor
-      action = .external(label: "Obsidian Installer") { _ in
-        Task { @MainActor in
-          MacApplicationWorkspace.shared.open(URL(string: "https://obsidian.md/download")!)
-        }
-      }
+      action = .openURL(URL(string: "https://obsidian.md/download")!, label: "Obsidian Installer")
     }
     return App.Update(
       app: bundle, remoteVersion: version, minimumOSVersion: nil,

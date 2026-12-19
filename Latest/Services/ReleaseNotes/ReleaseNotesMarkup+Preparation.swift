@@ -4,13 +4,18 @@ import Foundation
 
 extension ReleaseNotesMarkup {
   static func structuredMarkdown(_ markdown: String) -> String {
-    let cleaned = markdown.replacingOccurrences(
-      of: #"(?m)^(\h*)[-*•]\h+[-*•]\h+"#, with: "$1- ", options: .regularExpression
-    )
-    .replacingOccurrences(of: #"(?m)^(\h*)[•◦]\h+"#, with: "$1- ", options: .regularExpression)
-    return cleaned.components(separatedBy: .newlines).map { line in
+    mapProseLines(markdown) { line in
       let label = line.trimmingCharacters(in: .whitespaces)
-      if !label.hasPrefix("#"), ReleaseNotesMarkup.looksLikeVersionBoundary(label) {
+      guard !label.isEmpty else { return line }
+      if label.hasPrefix("#") {
+        return line.replacingOccurrences(
+          of: #"\h+\{#[\w.-]+\}\h*$"#, with: "", options: .regularExpression)
+      }
+      if let first = label.first, "-*•◦".contains(first) {
+        return line.replacingOccurrences(
+          of: #"^(\h*)(?:[-*•]\h+[-*•]|[•◦])\h+"#, with: "$1- ", options: .regularExpression)
+      }
+      if looksLikeVersionBoundary(label) {
         return "## " + label
       }
       if [
@@ -21,6 +26,32 @@ extension ReleaseNotesMarkup {
         return "### " + label
       }
       return line
+    }
+  }
+
+  /// Keep literal examples intact when stripping MDX and formatting headings.
+  static func mapProseLines(_ text: String, transform: (String) -> String?) -> String {
+    var fence: Substring?
+    return text.components(separatedBy: .newlines).compactMap { line in
+      let content = line.drop(while: { $0 == " " })
+      if let opening = fence {
+        if content.hasPrefix(opening),
+          content.dropFirst(opening.count).allSatisfy({
+            $0 == opening.first || $0.isWhitespace
+          })
+        {
+          fence = nil
+        }
+        return line
+      }
+      if let first = content.first, first == "`" || first == "~" {
+        let prefix = content.prefix(while: { $0 == first })
+        if prefix.count >= 3 {
+          fence = prefix
+          return line
+        }
+      }
+      return transform(line)
     }.joined(separator: "\n")
   }
 

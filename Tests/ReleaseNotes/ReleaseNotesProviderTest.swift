@@ -19,6 +19,7 @@ final class ReleaseNotesProviderTest: XCTestCase {
       """
       <h2>Release \(index).0</h2>
       <h3>January 5, 2026</h3>
+      <h3>Support for macOS 15.2</h3>
       <p>Fixed <strong>crashes</strong> opening <a href="./\(index)">Café \(index)</a>.</p>
       <ul><li>Improved file loading. \u{1F680}</li><li>Fixed a backup issue.</li></ul>
       """
@@ -27,6 +28,7 @@ final class ReleaseNotesProviderTest: XCTestCase {
     let navigation = "<h3>Versions 11.0 10.0 9.0 8.0</h3><p>Supports version 11.0 and newer.</p>"
     for page in [
       hidden + history, navigation + history, "<main>\(history)</main>",
+      "<article>\(history)</article>",
       history.replacingOccurrences(of: "Release 11.0", with: "<span>Release</span> 11.0"),
       history.replacingOccurrences(of: "Release 11.0", with: "Release 1&#49;.0"),
       history.replacingOccurrences(of: "<h2>", with: "<h2 class='title'>"),
@@ -48,18 +50,15 @@ final class ReleaseNotesProviderTest: XCTestCase {
   func testSpecializedParsersRequireAWholeDomain() {
     for host in [
       "support.ZOOM.com", "www.navicat.com", "zed.dev.", "chromereleases.googleblog.com",
+      "obsidian.md",
     ] {
-      XCTAssertTrue(
-        ReleaseNotesMarkup.usesSourceSpecificTextExtraction(for: URL(string: "https://\(host)/")!),
-        host)
+      XCTAssertNotEqual(URL(string: "https://\(host)/")!.releaseNotesSite, .other, host)
     }
     for host in [
       "unrelated-zoom.com", "zed.dev.example", "notnavicat.com",
       "chromereleases.googleblog.com.evil",
     ] {
-      XCTAssertFalse(
-        ReleaseNotesMarkup.usesSourceSpecificTextExtraction(for: URL(string: "https://\(host)/")!),
-        host)
+      XCTAssertEqual(URL(string: "https://\(host)/")!.releaseNotesSite, .other, host)
     }
     let mobile =
       "<article><h2>1.2 Mobile</h2><p>Added a preview for testing mobile layouts.</p></article>"
@@ -78,6 +77,7 @@ final class ReleaseNotesProviderTest: XCTestCase {
       <style>/* https://wrong.example/changelog/1.2 */</style>
       <noscript>\(hidden)</noscript>
       <svg>\(hidden)</svg>
+      <nav>\(hidden)</nav>
       <div title='\(hidden)'>Fixed the preview</div>
       <a data-href="/changelog/unrelated">Desktop 1.2</a>
       """
@@ -205,6 +205,162 @@ final class ReleaseNotesProviderTest: XCTestCase {
     XCTAssertEqual(requests.compactMap(\.url), [index, release])
   }
 
+  func testDirectAppcastLinkFollowsTheVersionEntryInsteadOfRenderingAnIndex() async throws {
+    let index = URL(string: "https://example.org/releases/")!
+    let detail = index.appending(component: "1.4.4")
+    let loader = FixtureNotesTransport([
+      index: (
+        200,
+        """
+        <h1>Release history</h1><ul>
+        <li><a href="1.4.40">1.4.40 Planned update, October 12</a></li>
+        <li><a href="1.4.4">1.4.4 Planned update, October 10</a></li></ul>
+        """
+      ),
+      detail: (200, "<h2>Version 1.4.4</h2><p>Fixed a crash while printing.</p>"),
+    ])
+    let source = App.Update.ReleaseNotes.url(url: index)
+    let app = makeReleaseNotesApp(releaseNotes: source)
+    let result = try await ReleaseNotesPipeline(remote: ReleaseNotesRemote(loader: loader))
+      .resolve(source, fallback: nil, for: app).get()
+    XCTAssertEqual(result.provenance, .changelog)
+    XCTAssertEqual(
+      result.content.string.trimmingCharacters(in: .whitespacesAndNewlines),
+      "Version 1.4.4\nFixed a crash while printing.")
+    let requests = await loader.requests
+    XCTAssertEqual(requests.compactMap(\.url), [index, detail])
+  }
+
+  @MainActor
+  func testSelectingAnotherAppSuppressesThePreviousRequestWhileTheSharedLoadCompletes() async throws
+  {
+    let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    let started = expectation(description: "First load started")
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let url = URL(string: "https://example.org/releases/first")!
+    let transport = FixtureNotesTransport([
+      url: (200, "<p>First release fixed importing documents.</p>")
+    ]) {
+      started.fulfill()
+      for await _ in gate.stream { break }
+    }
+    let remote = ReleaseNotesRemote(loader: transport)
+    let provider = ReleaseNotesProvider(
+      persistentCache: ReleaseNotesPersistentCache(directoryURL: directory, maximumStoredBytes: 0),
+      remote: remote)
+    let old = makeReleaseNotesApp(releaseNotes: .url(url: url))
+    provider.releaseNotes(for: old) { _ in XCTFail("Superseded notes were delivered") }
+    await fulfillment(of: [started], timeout: 2)
+    let current = makeReleaseNotesApp(html: "Second release fixes a crash when opening documents.")
+    let replacement = try await releaseNotes(for: current, provider: provider)
+    XCTAssertTrue(replacement.string.contains("Second release"))
+    gate.continuation.finish()
+    let oldPage = try await remote.fetchHTML(from: url)
+    XCTAssertTrue(oldPage.contains("First release"))
+    let cached = try await releaseNotes(for: current, provider: provider)
+    XCTAssertTrue(cached === replacement)
+    let requests = await transport.requests
+    XCTAssertEqual(requests.count, 1)
+  }
+
+  @MainActor
+  func testAcrobatFollowsOnlyTheSelectedContinuousTrackRelease() async throws {
+    let index = URL(string: "https://www.adobe.com/devnet-docs/acrobatetk/tools/ReleaseNotesDC/")!
+    let release = index.appending(path: "continuous/dec.html")
+    let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let bundle = App.Bundle(
+      version: Version(versionNumber: "26.003.22182", buildNumber: nil),
+      name: "Acrobat", bundleIdentifier: "com.adobe.Acrobat.Pro",
+      fileURL: directory.appending(path: "Acrobat.app"), source: .none)
+    let update = try AcrobatUpdate.update(for: bundle, data: Data("26.003.22210\n".utf8))
+    let loader = FixtureNotesTransport([
+      index: (
+        200,
+        """
+        <a href="acrobatclassic/wrong.html">26.003.22210 Classic</a>
+        <a href="acrobatclassic/continuous/wrong.html">26.003.22210 Classic</a>
+        <a href="https://example.com/releases/continuous/fake.html">26.003.22210</a>
+        <a href="continuous/older.html">26.003.22182 Planned update</a>
+        <a href="continuous/dec.html#dec"><span>26.003.22210 Planned update, Dec 08, 2026</span></a>
+        <table><tr><td>26.003.22210</td><td>None</td></tr></table>
+        <h2>Adobe Acrobat 2024 Track Installers</h2><p>Download earlier versions.</p>
+        """
+      ),
+      release: (
+        200,
+        """
+        <h1>26.003.22210 Planned update, Dec 08, 2026<a href="#dec">&#xf0c1;</a></h1>
+        <section id="available-installers"><h2>Installers</h2><p>Windows packages</p></section>
+        <section id="new-product-features"><h2>Features</h2><p>None</p></section>
+        <section id="security-bulletin"><h2>Security bulletin</h2>
+        <p>See the <a href="../bulletin">security fixes</a> for this release.</p></section>
+        <section id="bug-fixes"><h2>Bug fixes<a href="#bug-fixes">¶</a></h2>
+          <section id="stability"><h3>Stability</h3><ul>
+            <li><p>Fixed opening PDFs.</p></li><li><p>Fixed editing.</p></li>
+            <li><p>Fixed saving.</p></li><li><p>Fixed printing.</p></li>
+            <li><p>Fixed signing.</p></li>
+          </ul></section>
+        </section>
+        <section id="technical-details"><h2>Technical details</h2><p>Update order.</p></section>
+        """
+      ),
+    ])
+    let provider = ReleaseNotesProvider(
+      persistentCache: ReleaseNotesPersistentCache(directoryURL: directory),
+      remote: ReleaseNotesRemote(loader: loader))
+    let app = App(bundle: bundle, update: .success(update), isIgnored: false)
+    let notes = try await releaseNotes(for: app, provider: provider)
+    XCTAssertEqual(
+      notes.string,
+      """
+      26.003.22210 Planned update, Dec 08, 2026
+      Security bulletin
+      See the security fixes for this release.
+      Bug fixes
+      Stability
+      • Fixed opening PDFs.
+      • Fixed editing.
+      • Fixed saving.
+      • Fixed printing.
+      • Fixed signing.
+
+      """)
+    XCTAssertEqual(notes.runs.compactMap(\.link), [index.appending(component: "bulletin")])
+    XCTAssertTrue(notes.runs.contains { $0.text == "Bug fixes" && $0.style?.bold == true })
+    let requests = await loader.requests
+    XCTAssertEqual(requests.compactMap(\.url), [index, release])
+  }
+
+  func testSpecializedSourcesNeverFallBackToAnotherPlatformOrVersion() async {
+    for (page, title) in [
+      ("https://www.navicat.com/notes", "Navicat Premium (Windows) version 17.3.12"),
+      ("https://chromereleases.googleblog.com/", "Chrome for Android 17.3.12"),
+      ("https://obsidian.md/changelog/", "17.3.12 Mobile"),
+      ("https://support.zoom.com/notes", "Zoom 17.3.12 for Android"),
+      (
+        "https://www.adobe.com/devnet-docs/acrobatetk/tools/ReleaseNotesDC/continuous/old.html",
+        "17.3.120 Planned update"
+      ),
+    ] {
+      let url = URL(string: page)!
+      let html = """
+        <article><h1>\(title)</h1>
+        <section id="bug-fixes"><h2>Bug fixes</h2><p>Fixed a crash printing documents.</p></section>
+        </article>
+        """
+      let remote = ReleaseNotesRemote(loader: FixtureNotesTransport([url: (200, html)]))
+      let result = await remote.fetchChangelogContent(
+        from: [url], versionPrefix: "17.3.12", allowsLatestFallback: true)
+      XCTAssertNil(result, title)
+      XCTAssertThrowsError(
+        try ReleaseNotesMarkup.attributedString(
+          from: html, baseURL: url, relevantVersion: "17.3.12"
+        ).get(), title)
+    }
+  }
+
   @MainActor
   func testProviderUsesPrimaryGitHubContentWithoutLoadingCatalogFallback() async throws {
     let api = URL(string: "https://api.github.com/repos/example/editor/releases/tags/v1.4.4")!
@@ -303,6 +459,37 @@ final class ReleaseNotesProviderTest: XCTestCase {
       completed.fulfill()
     }
     await fulfillment(of: [completed], timeout: 3)
+  }
+
+  @MainActor
+  func testResponsiveChangelogCanMountAndCancelledNavigationReleasesWaiter() async throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).html")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try """
+    <html><body><script>
+    if (innerWidth > 0 && innerHeight > 0) document.body.innerHTML = '<h2>' + 'Ready' + '</h2>';
+    </script></body></html>
+    """.write(to: file, atomically: true, encoding: .utf8)
+    let html = try await WebContentLoader.content(from: file)
+    XCTAssertTrue(html.contains("<h2>Ready</h2>"))
+
+    let extracting = expectation(description: "Waiting for a dynamic page")
+    let task = Task {
+      try await WebContentLoader.content(
+        from: file,
+        extractContent: { _ in
+          extracting.fulfill()
+          return nil
+        })
+    }
+    await fulfillment(of: [extracting], timeout: 3)
+    task.cancel()
+    do {
+      _ = try await task.value
+      XCTFail("A cancelled navigation must not publish content.")
+    } catch {
+      XCTAssertTrue(error is CancellationError)
+    }
   }
 
   @MainActor
@@ -472,17 +659,17 @@ final class ReleaseNotesProviderTest: XCTestCase {
   }
 
   @MainActor
-  func testGitHubSelectedReleaseKeepsBodyBeforeVersionedDownloadLink() async throws {
+  func testGitHubSelectedReleaseKeepsBodyBeforeVersionedDownloadLink() throws {
     let html = """
       <p>BetterDisplay 5 brings expanded display arrangement and advanced image controls.</p>
       <h2>Highlights</h2><ul><li>Improved brightness syncing after wake.</li></ul>
       <p><a href="https://github.com/waydabber/BetterDisplay/releases/download/v5.0.5/BetterDisplay-v5.0.5.dmg">Download for macOS</a></p>
       """
-    let result = await ReleaseNotesMarkup.githubAttributedStringByPreparingOffMain(
+    let result = ReleaseNotesMarkup.githubContent(
       from: html, title: nil,
       baseURL: URL(string: "https://github.com/waydabber/BetterDisplay/releases/tag/v5.0.5")!,
       relevantVersion: "5.0.5")
-    let text = try XCTUnwrap(result).get().string
+    let text = try XCTUnwrap(result).string
     XCTAssertTrue(text.contains("expanded display arrangement"))
     XCTAssertTrue(text.contains("Improved brightness syncing"))
   }
@@ -495,7 +682,7 @@ final class ReleaseNotesProviderTest: XCTestCase {
   }
 
   @MainActor
-  func testGitHubMarkdownOmitsHTMLDownloadButtonsOutsideCodeFences() async throws {
+  func testGitHubMarkdownOmitsHTMLDownloadButtonsOutsideCodeFences() throws {
     let button =
       #"<a href="https://example.com/BetterDisplay-v5.0.6.dmg"><img src="https://example.com/download.png" width="175" alt="Download for macOS"/></a>"#
     let markdown = """
@@ -509,11 +696,11 @@ final class ReleaseNotesProviderTest: XCTestCase {
 
       \(button)
       """
-    let result = await ReleaseNotesMarkup.githubAttributedStringByPreparingOffMain(
+    let result = ReleaseNotesMarkup.githubContent(
       from: markdown, title: nil,
       baseURL: URL(string: "https://github.com/waydabber/BetterDisplay/releases/tag/v5.0.6"),
       relevantVersion: "5.0.6")
-    let text = try XCTUnwrap(result).get().string
+    let text = try XCTUnwrap(result).string
     XCTAssertTrue(text.contains("BetterDisplay 5.0.6"))
     XCTAssertTrue(text.contains("Fixed brightness syncing after wake"))
     XCTAssertTrue(text.contains("Improved display arrangement reliability"))
@@ -781,12 +968,18 @@ private actor FixtureNotesTransport: ReleaseNotesHTTPDataLoading {
   private let responses: [URL: (Int, String)]
   private(set) var requests = [URLRequest]()
 
-  init(_ responses: [URL: (Int, String)]) { self.responses = responses }
+  private let beforeLoad: @Sendable () async -> Void
+
+  init(_ responses: [URL: (Int, String)], beforeLoad: @escaping @Sendable () async -> Void = {}) {
+    self.responses = responses
+    self.beforeLoad = beforeLoad
+  }
 
   func load(_ request: URLRequest, maximumResponseSize: Int) async throws
     -> ReleaseNotesFetchResponse
   {
     requests.append(request)
+    await beforeLoad()
     let url = try XCTUnwrap(request.url)
     guard let (status, body) = responses[url] else {
       XCTFail("Unexpected request to \(url)")

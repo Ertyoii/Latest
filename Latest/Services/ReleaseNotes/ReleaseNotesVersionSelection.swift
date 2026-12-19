@@ -20,84 +20,52 @@ extension ReleaseNotesMarkup {
     let lines = text.components(separatedBy: .newlines)
     var startIndex: Int?
 
-    if !versionCandidates.isEmpty {
-      func matchers(preferredSuffix: String?) -> [NSRegularExpression] {
-        versionCandidates.compactMap { version in
-          let escapedVersion = NSRegularExpression.escapedPattern(for: version)
-          let pattern: String
-          if let preferredSuffix {
-            let escapedSuffix = NSRegularExpression.escapedPattern(for: preferredSuffix)
-            pattern = #"(^|[^\w.])v?\#(escapedVersion)\s+\#(escapedSuffix)([^\w]|\z)"#
-          } else {
-            pattern = #"(^|[^\w.])v?\#(escapedVersion)([^\w.]|\z)"#
-          }
-          return try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
-        }
-      }
-
-      let standardMatchers = matchers(preferredSuffix: nil)
-      let preferredMatchers = preferredSuffix.map { matchers(preferredSuffix: $0) } ?? []
-
-      // Keep the first match at each priority in a single pass. A preferred
-      // platform wins over a heading for a different platform.
-      var preferred: Int?
-      var heading: Int?
-      var boundary: Int?
-      var anyMatch: Int?
+    if let matcher = versionMatcher(versionCandidates, suffix: preferredSuffix) {
+      // Only a release label can select a version. Body references, linked
+      // downloads and issue descriptions may mention entirely different builds.
       for (index, line) in lines.enumerated() {
         let range = NSRange(location: 0, length: line.utf16.count)
-        guard standardMatchers.contains(where: { $0.firstMatch(in: line, range: range) != nil }),
-          !Self.looksLikeVersionNavigation(line, at: index, in: lines)
+        guard matcher.firstMatch(in: line, range: range) != nil,
+          !looksLikeVersionNavigation(line, at: index, in: lines)
         else { continue }
-
-        let isBoundary = Self.looksLikeVersionBoundary(line)
-        if !preferredMatchers.isEmpty {
-          let trimmed = line.trimmingCharacters(in: .whitespaces)
-          let trimmedRange = NSRange(location: 0, length: trimmed.utf16.count)
-          if preferredMatchers.contains(where: {
-            $0.firstMatch(in: trimmed, range: trimmedRange) != nil
-          }) {
-            if isBoundary {
-              startIndex = index
-              break
-            }
-            if preferred == nil { preferred = index }
+        let label = cleaningInlineMarkdown(in: line).trimmingCharacters(in: .whitespaces)
+        guard
+          matcher.firstMatch(in: label, range: NSRange(location: 0, length: label.utf16.count))
+            != nil
+        else { continue }
+        if looksLikeVersionBoundary(label) || looksLikeDateReleaseBoundary(label) {
+          if label.hasPrefix("#") || preferredSuffix != nil {
+            startIndex = index
+            break
           }
+          if startIndex == nil { startIndex = index }
+        } else if let preferredSuffix, label.hasSuffix(" " + preferredSuffix), startIndex == nil {
+          startIndex = index
         }
-        if isBoundary {
-          if heading == nil, line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
-            heading = index
-            if preferredMatchers.isEmpty { break }
-          }
-          if boundary == nil { boundary = index }
-        }
-        if anyMatch == nil { anyMatch = index }
       }
-      startIndex = startIndex ?? preferred ?? heading ?? boundary ?? anyMatch
     }
 
-    if startIndex == nil, allowFirstSectionFallback {
-      startIndex = lines.firstIndex { line in
-        Self.looksLikeReleaseBoundary(line)
-      }
+    if startIndex == nil, allowFirstSectionFallback, preferredSuffix == nil {
+      startIndex = lines.firstIndex(where: looksLikeReleaseBoundary)
     }
 
     guard let startIndex else { return nil }
-    let exactVersion = version?.trimmingCharacters(in: .whitespacesAndNewlines)
     let startLine = lines[startIndex]
     let shouldEndAtVersionBoundary = Self.looksLikeVersionBoundary(startLine)
+    let headingLevel = startLine.prefix(while: { $0 == "#" }).count
     var hasBody = false
     var endIndex = lines.endIndex
     for index in (startIndex + 1)..<lines.endIndex {
       let line = lines[index]
       let isDate = Self.looksLikeDateReleaseBoundary(line)
       let isImmediateDateAfterBareVersion = !hasBody && isDate
+      let nestedHeading = headingLevel > 0 && line.prefix(while: { $0 == "#" }).count > headingLevel
       let isBoundary =
-        Self.looksLikeVersionBoundary(line)
+        (!nestedHeading && looksLikeVersionBoundary(line))
         || (isDate && (!shouldEndAtVersionBoundary || hasBody))
 
       if isBoundary
-        && (hasBody || !(exactVersion.map { line.localizedCaseInsensitiveContains($0) } ?? false))
+        && (hasBody || !lineContainsVersionCandidate(line, candidates: versionCandidates))
       {
         endIndex = index
         break
@@ -107,19 +75,46 @@ extension ReleaseNotesMarkup {
       }
     }
 
-    let selectedLines = lines[startIndex..<endIndex]
-    guard !selectedLines.isEmpty else { return nil }
+    return lines[startIndex..<endIndex].joined(separator: "\n")
+  }
 
-    return selectedLines.joined(separator: "\n")
+  static func containsReleaseHistory(_ text: String) -> Bool {
+    guard text.utf8.contains(UInt8(ascii: ".")) else { return false }
+    var labels = 0
+    for (index, line) in text.split(separator: "\n").enumerated() {
+      guard line.utf8.contains(UInt8(ascii: ".")), line.utf8.count < 512 else { continue }
+      let label = cleaningInlineMarkdown(in: String(line)).trimmingCharacters(in: .whitespaces)
+      if label.range(
+        of: #"(?i)^(?:#{1,6}\h+)?(?:version\h+|release\h+)?v?\d+(?:\.\d+)+(?:\h*|\h+[-:(–—].*)$"#,
+        options: .regularExpression) != nil
+      {
+        return true
+      }
+      if looksLikeVersionBoundary(label) {
+        // A feature name such as “Smart Group 3.0” can have its own version.
+        if index == 0, label.hasPrefix("#"), label.last?.isNumber == true { return true }
+        labels += 1
+        if labels > 1 { return true }
+      }
+    }
+    return false
+  }
+
+  private static func versionMatcher(_ candidates: [String], suffix: String? = nil)
+    -> NSRegularExpression?
+  {
+    guard !candidates.isEmpty else { return nil }
+    let versions = candidates.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+    let ending =
+      suffix.map { #"\s+\#(NSRegularExpression.escapedPattern(for: $0))([^\w]|\z)"# }
+      ?? #"([^\w.]|\z)"#
+    return try? NSRegularExpression(
+      pattern: #"(^|[^\w.])v?(?:\#(versions))"# + ending, options: .caseInsensitive)
   }
 
   static func lineContainsVersionCandidate(_ line: String, candidates: [String]) -> Bool {
-    candidates.contains { candidate in
-      let escapedCandidate = NSRegularExpression.escapedPattern(for: candidate)
-      return line.range(
-        of: #"(^|[^\w.])v?\#(escapedCandidate)([^\w.]|\z)"#,
-        options: [.regularExpression, .caseInsensitive]) != nil
-    }
+    let range = NSRange(location: 0, length: line.utf16.count)
+    return versionMatcher(candidates)?.firstMatch(in: line, range: range) != nil
   }
 
   static func versionCandidates(from version: String?) -> [String] {
@@ -148,6 +143,7 @@ extension ReleaseNotesMarkup {
       line = line.replacingOccurrences(
         of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
     }
+    if line.hasPrefix("[") { line = cleaningInlineMarkdown(in: line) }
     guard let first = line.utf8.first,
       (65...90).contains(first)
         || (48...57).contains(first) || first >= 128
@@ -172,11 +168,14 @@ extension ReleaseNotesMarkup {
       label.utf8.index(after: firstDot) != label.utf8.endIndex,
       label.count < 180, !label.hasPrefix("-"), !label.hasPrefix("•"),
       !label.lowercased().hasPrefix("download"),
+      !label.lowercased().hasPrefix("changes since "),
       let range = label.range(
-        of: #"(?i)^(?:[^\d\n]{0,65})v?\d+(?:\.\d+)+(?:[a-z]+\d*)?"#, options: .regularExpression)
+        of: #"(?i)^(?:[^.\n]{0,65}?\b)v?\d+(?:\.\d+)+(?:[a-z]+\d*)?"#, options: .regularExpression)
     else { return false }
     let suffix = label[range.upperBound...].trimmingCharacters(in: .whitespaces)
     if line.hasPrefix("#") { return true }
+    // A wrapped paragraph ending in a version is not a release heading.
+    guard label[range].split(whereSeparator: \.isWhitespace).count <= 6 else { return false }
     if suffix.isEmpty || suffix.first.map({ ":(-–—".contains($0) }) == true { return true }
     if ["desktop", "mobile", "release", "release notes"].contains(suffix.lowercased()) {
       return true

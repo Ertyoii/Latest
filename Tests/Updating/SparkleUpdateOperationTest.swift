@@ -52,6 +52,24 @@ final class SparkleUpdateCheckerTest: XCTestCase {
     }
   }
 
+  func testEmbeddedIndexYieldsToTheExplicitOrVersionMatchedLink() {
+    let index = """
+      <h2>Available installers</h2><ul>
+      <li><a href="../notes/1.9">1.9 Planned update, September 2026</a></li>
+      <li><a href="../notes/2.0">2.0 Planned update, December 2026</a></li>
+      </ul>
+      """
+    let explicit = URL(string: "https://example.invalid/notes/current")!
+    for link in [nil, explicit] {
+      let result = update(description: index, notes: link)
+      guard case .url(let resolved) = result.releaseNotes else {
+        return XCTFail("An installer index is not a release body")
+      }
+      XCTAssertEqual(
+        resolved.absoluteString, link?.absoluteString ?? "https://example.invalid/notes/2.0")
+    }
+  }
+
   func testInformationalReleasesAreNeverInstalledByUpdateAll() throws {
     for (link, label) in [
       ("https://vendor.example/upgrade", "vendor.example"),

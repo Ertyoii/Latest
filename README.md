@@ -91,7 +91,7 @@ Notes can load even when a check fails. The vendor catalog provides a fallback f
 ./script/audit_release_notes.sh --catalog /path/to/cask.json
 ```
 
-The default audit is offline. Live audits save reports and HTML under `build/` and use an isolated cache. `audit_release_note_coverage.sh` checks source routes, not whether the remote notes are usable.
+The default audit is offline. Live audits use an isolated cache and save reports and HTML under `build/`. They flag malformed notes, including installer indexes, mixed releases and broken heading links. The reports list unavailable notes separately. Use `audit_release_note_coverage.sh` to check source routes only.
 
 ## Performance and visual checks
 

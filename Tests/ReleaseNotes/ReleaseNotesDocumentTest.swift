@@ -5,6 +5,183 @@ import XCTest
 @testable import Latest
 
 final class ReleaseNotesDocumentTest: XCTestCase {
+  private func rendered(_ source: String, at page: String, version: String = "2.18") throws
+    -> String
+  {
+    let url = try XCTUnwrap(URL(string: page))
+    let selection = try XCTUnwrap(
+      ReleaseNotesMarkup.relevantChangelogText(
+        fromHTML: source, version: version, pageURL: url, allowFirstSectionFallback: false), page)
+    return try ReleaseNotesMarkup.attributedString(from: selection, baseURL: url).get().string
+  }
+
+  func testVendorSectionsExcludeDownloadMenusPromotionsAndOtherPlatforms() throws {
+    for (page, source) in [
+      (
+        "https://www.firefox.com/en-US/firefox/2.18/releasenotes/",
+        """
+        <div class="fl-c-release-notes-summary"><h2>2.18 Firefox Release</h2></div>
+        <section class="c-release-notes"><h3>Fixed</h3><ul>
+        <li><div><p>Fixed a crash.</p></div></li></ul></section>
+        <h3>Unrelated download menu</h3>
+        """
+      ),
+      (
+        "https://www.apptorium.com/app/release-notes/2.18",
+        """
+        <section class="release-notes release-notes-page"><h1>App 2.18</h1><ul>
+        <li><div><h3>Stability</h3><p>Fixed a crash.</p></div></li>
+        <li><div><h3>Sharing</h3><p>Fixed importing files.</p></div></li>
+        <li><div><h3>Editing</h3><p>Fixed editing files.</p></div></li>
+        <li><div><h3>Saving</h3><p>Fixed saving files.</p></div></li>
+        </ul></section>
+        <section class="more-apps"><h2>Unrelated applications</h2></section>
+        """
+      ),
+      (
+        "https://www.raycast.com/changelog/macos/2-18",
+        """
+        <article><a href="/changelog/ios/2-18">v2.18</a><div class="markdown">Unrelated iOS notes</div></article>
+        <article><a href="/changelog/macos/2-18">v<!-- -->2.18</a>
+        <div class="markdown body"><p>Fixed a crash.</p></div></article>
+        """
+      ),
+      (
+        "https://iterm2.com/downloads.html",
+        """
+        <pre>Version 2.180 of iTerm2 was built yesterday. Unrelated version.</pre>
+        <a>Unrelated controls</a><pre>Version 2.18 of iTerm2 was built today.
+        - Fixed a crash.
+        You can use the following to verify the zip file on this site:
+        Unrelated signature</pre>
+        """
+      ),
+      (
+        "https://www.jetbrains.com/app/whatsnew/2-18/",
+        """
+        <h1>What's New in App 2.18</h1><a href="/download">Download</a>
+        <h2>Updates</h2><p>Fixed a crash.</p><h2>Start now</h2><h3>Unrelated sales</h3>
+        """
+      ),
+      (
+        "https://code.visualstudio.com/updates/",
+        """
+        <main class="docs-main-content body">
+        <h1>Visual Studio Code 2.18</h1>
+        <p>Release date: December 15, 2026 Stable</p>
+        <p><strong>Update 2.18.1</strong>: The update addresses security issues.</p>
+        <details class="compact release-downloads"><summary>Downloads for 2.18</summary>
+          <p>Unrelated installers</p></details>
+        <details><summary>Stability</summary><p>Fixed a crash.</p></details></main>
+        <p>Unrelated navigation</p>
+        """
+      ),
+      (
+        "https://rogueamoeba.com/support/releasenotes/",
+        """
+        <h2>Fission <span>2.18<span class="badge">MacOS Support</span></span></h2><p>Fixed a crash.</p>
+        <h2>Fission 2.17</h2><p>Unrelated older fixes.</p>
+        """
+      ),
+    ] {
+      let text = try rendered(source, at: page)
+      XCTAssertTrue(text.contains("2.18"), page)
+      XCTAssertTrue(text.contains("Fixed a crash."), page)
+      XCTAssertFalse(text.contains("Unrelated"), page)
+      XCTAssertFalse(text.contains("Download"), page)
+    }
+  }
+
+  func testParagraphsInsideListItemsKeepOneBulletAndSeparateTheTitle() throws {
+    let html = """
+      <ul><li>Transaction control<p>Fixed pending changes.</p><p>Improved saving.</p></li>
+      <li><p>Improved rollback.</p></li></ul>
+      """
+    let notes = try ReleaseNotesMarkup.attributedString(from: html, baseURL: nil).get()
+    XCTAssertEqual(
+      notes.string,
+      "• Transaction control\nFixed pending changes.\nImproved saving.\n• Improved rollback.\n")
+  }
+
+  func testWaveLinkChecksThePlatformOnBothIndexAndArticle() throws {
+    let index = URL(
+      string: "https://help.elgato.com/hc/en-us/sections/4913442828941-Wave-Link-Release-Notes")!
+    let links = """
+      <a href="/articles/Wave-Link-3-5-Windows-Release-Notes">Wave Link 3.5 (Windows) Release Notes</a>
+      <a href="/articles/Wave-Link-3-5-macOS-Release-Notes">Wave Link 3.5 (macOS) Release Notes</a>
+      """
+    let page = try XCTUnwrap(
+      ReleaseNotesMarkup.linkedChangelogURL(fromHTML: links, version: "3.5.0", pageURL: index))
+    XCTAssertTrue(page.path.contains("macOS"))
+    let article = """
+      <h1 itemprop="name">Wave Link 3.5 (macOS) Release Notes</h1>
+      <div itemprop="articleBody"><h3>Download Links</h3><a href="/setup.dmg">Installer</a>
+      <h3>What’s new in Wave Link 3.5?</h3><p>Fixed audio routing.</p></div>
+      <p>Was this article helpful?</p>
+      """
+    let text = try rendered(article, at: page.absoluteString, version: "3.5.0")
+    XCTAssertEqual(text, "What’s new in Wave Link 3.5?\nFixed audio routing.\n")
+    XCTAssertNil(
+      ReleaseNotesMarkup.relevantChangelogText(
+        fromHTML: article.replacingOccurrences(of: "macOS", with: "Windows"),
+        version: "3.5.0", pageURL: page, allowFirstSectionFallback: false))
+  }
+
+  func testDesktopSectionOmitsFoldCountsAndNextLinkedDate() throws {
+    let html = """
+      <div><a href="/changelog/mobile-v2.18/">2.18 Mobile</a></div><p>Unrelated mobile changes.</p>
+      <div><a href="/changelog/desktop-v2.18/">2.18 Desktop</a></div>
+      <div><a href="/pricing#catalyst">catalyst</a></div>
+      <details><summary><span>New</span><span class="changelog-fold-count">2</span></summary>
+      <ul><li>Fixed editing.</li><li>Fixed scrolling.</li></ul></details>
+      <div><a href="/changelog/desktop-v2.17/">November 3, 2026</a></div>
+      <div><a href="/changelog/desktop-v2.17/">2.17 Desktop</a></div><p>Older release.</p>
+      """
+    let text = try rendered(html, at: "https://obsidian.md/changelog/")
+    XCTAssertEqual(
+      text.trimmingCharacters(in: .whitespacesAndNewlines),
+      "2.18 Desktop\nNew\n• Fixed editing.\n• Fixed scrolling.")
+  }
+
+  func testVersionedMDXKeepsIntroductionAndLiteralCode() throws {
+    let markdown = """
+      ---
+      title: App 2.18
+      ---
+      This release improves startup.
+      <SponsorBanner />
+      ## Performance
+      There are performance improvements across the board in App 2.18
+      that reduce memory use.
+      ```swift
+      import Foundation
+      # Title {#literal}
+      ```
+      """
+    let text = try rendered(markdown, at: "https://example.com/notes/2-18.mdx")
+    XCTAssertTrue(text.hasPrefix("This release improves startup."))
+    XCTAssertTrue(text.contains("import Foundation\n# Title {#literal}"))
+    XCTAssertFalse(text.contains("SponsorBanner"))
+  }
+
+  func testMarkdownDropsDownloadIndexAndHeadingAnchorsButPreservesFixLinks() throws {
+    let markdown = """
+      ## 2.18
+      Download Docker Desktop:
+      - [Mac](https://example.com/mac.dmg)
+      - [Windows](https://example.com/windows.exe)
+
+      ### Bug fixes {#218-bug-fixes}
+      - Fixed [saving files](https://example.com/issue).
+      ## 2.17
+      - Older fixes.
+      """
+    let text = try rendered(markdown, at: "https://example.com/history.md")
+    XCTAssertEqual(
+      text.trimmingCharacters(in: .whitespacesAndNewlines),
+      "2.18\nBug fixes\n• Fixed saving files.")
+  }
+
   func testHTMLTextNodesEscapePunctuationAndUntrustedListOrdinalsDoNotOverflow() throws {
     let html =
       "<p>Café\t\n &lt;name&gt;  [*a_b*] \\🙂</p><ol start=\"\(Int.max)\"><li>Item</li><li>Next</li></ol>"

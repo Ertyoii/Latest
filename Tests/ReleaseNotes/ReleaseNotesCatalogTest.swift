@@ -48,13 +48,20 @@ final class ReleaseNotesCatalogTest: XCTestCase {
       source: .sparkle
     )
 
+    let link = URL(string: "https://waydabber.github.io/BetterDisplay/changelog.html?tag=v4.3.4")!
+    let other = App.Bundle(
+      version: bundle.version, name: bundle.name,
+      bundleIdentifier: "example.unrelated", fileURL: bundle.fileURL, source: .sparkle)
+    let version = Version(versionNumber: "4.3.4", buildNumber: "50021")
+    XCTAssertNil(
+      ReleaseNotesSourceCatalog.releaseNotes(
+        forSparkleReleaseNotesURL: link, bundle: other, remoteVersion: version))
+    XCTAssertNil(
+      ReleaseNotesSourceCatalog.releaseNotes(
+        forSparkleReleaseNotesURL: link, bundle: bundle, remoteVersion: bundle.version))
     guard
       case .githubRelease(let apiURL, let fallbackHTML) = ReleaseNotesSourceCatalog.releaseNotes(
-        forSparkleReleaseNotesURL: URL(
-          string: "https://waydabber.github.io/BetterDisplay/changelog.html?tag=v4.3.4")!,
-        bundle: bundle,
-        remoteVersion: Version(versionNumber: "4.3.4", buildNumber: "50021")
-      )
+        forSparkleReleaseNotesURL: link, bundle: bundle, remoteVersion: version)
     else {
       return XCTFail("Expected BetterDisplay appcast link to resolve to its backing GitHub release")
     }
@@ -264,7 +271,6 @@ final class ReleaseNotesCatalogTest: XCTestCase {
     let expectedURLs = [
       "microsoft-edge":
         "https://learn.microsoft.com/en-us/deployedge/microsoft-edge-relnote-stable-channel",
-      "raycast": "https://www.raycast.com/changelog",
       "slack": "https://slack.com/release-notes/mac",
       "warp": "https://docs.warp.dev/changelog",
     ]
@@ -283,8 +289,38 @@ final class ReleaseNotesCatalogTest: XCTestCase {
     }
   }
 
+  func testCatalogMapsStableWarpBuildsToTheDatedChangelog() {
+    let version = Version(versionNumber: "0.2026.12.09.08.19.stable_00", buildNumber: nil)
+    guard
+      case .changelog(let urls, let prefix, let latest, _) =
+        ReleaseNotesSourceCatalog.releaseNotes(forHomebrewToken: "warp", version: version)
+    else { return XCTFail("Expected a stable Warp release") }
+    XCTAssertEqual(urls.map(\.absoluteString), ["https://docs.warp.dev/changelog/2026.md"])
+    XCTAssertEqual(prefix, "0.2026.12.09.08.19")
+    XCTAssertFalse(latest)
+  }
+
+  func testArchivesUseTheSameTemplateValidationAsTheCurrentRelease() {
+    for template in [
+      "http://example.org/notes", "https://user@example.org/", "https://example.org/{unknown}",
+    ] {
+      let definition = ReleaseNotesSourceDefinition(
+        keys: ["app"], homebrewTokens: [], kind: .changelog,
+        urlTemplate: "https://example.org/notes", archives: ["4": template],
+        versionPrefix: .exact, knownFallbackKey: nil, allowsLatestFallback: nil)
+      XCTAssertThrowsError(
+        try ReleaseNotesCatalogCodec.validate(
+          .init(
+            schemaVersion: 1, definitions: [definition]))
+      ) { error in
+        XCTAssertEqual(error as? ReleaseNotesCatalogValidationError, .invalidURLTemplate)
+      }
+    }
+  }
+
   func testNewSourcesMatchPublishedVersionPrecision() throws {
     for (token, version, prefix) in [
+      ("raycast", "2.18.1.0", "2.18"),
       ("expressvpn", "14.2.1.13658", "14.2.1"), ("navicat-for-postgresql", "17.3.12", "17.3.12"),
       ("navicat-for-sqlite", "17.3.12", "17.3.12"),
     ] {
@@ -346,7 +382,7 @@ final class ReleaseNotesCatalogTest: XCTestCase {
       ("sidenotes", "1.6.3", "https://www.apptorium.com/sidenotes/release-notes/1.6.3"),
       (
         "elgato-wave-link", "3.2.2",
-        "https://help.elgato.com/hc/en-us/sections/4913442828941-Wave-Link-Release-Notesverf%C3%BCgbar"
+        "https://help.elgato.com/hc/en-us/sections/4913442828941-Wave-Link-Release-Notes"
       ),
       ("app-cleaner", "9.2.4", "https://nektony.com/mac-app-cleaner/download"),
       ("disk-expert", "6.0.2", "https://nektony.com/disk-expert/download"),
@@ -370,6 +406,9 @@ final class ReleaseNotesCatalogTest: XCTestCase {
         "https://raw.githubusercontent.com/eclipse-platform/www.eclipse.org-eclipse/master/news/4.40/platform.md"
       ),
       ("parallels", "26.4.0", "https://kb.parallels.com/en/131014"),
+      ("parallels", "27.1.0", "https://kb.parallels.com/en/131168"),
+      ("little-snitch", "6.5", "https://www.obdev.at/products/littlesnitch/releasenotes6.html"),
+      ("istat-menus@5", "5.32", "https://bjango.com/mac/istatmenus/versionhistory/"),
     ]
 
     for (token, version, expectedURL) in expectations {

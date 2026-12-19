@@ -95,7 +95,23 @@ enum ReleaseNotesWebDocument {
   static func html(for text: ReleaseNotesContent) -> String {
     var body = [UInt8]()
     body.reserveCapacity(text.string.utf8.count + text.runs.count * 16)
+    var atStart = true
+    var wrapped = false
     for segment in text.runs {
+      // Keep the original line breaks for selection and copying. A list item
+      // can span multiple runs with different links and emphasis.
+      if segment.text == "\n" {
+        if wrapped { body.append(contentsOf: "</span>".utf8) }
+        body.append(10)
+        atStart = true
+        wrapped = false
+        continue
+      }
+      if atStart, let opening = paragraphOpening(for: segment) {
+        body.append(contentsOf: opening.utf8)
+        wrapped = true
+      }
+      atStart = false
       let link = ReleaseNotesContent.externalURL(segment.link)
       if let link {
         body.append(contentsOf: "<a href=\"".utf8)
@@ -117,6 +133,7 @@ enum ReleaseNotesWebDocument {
       }
       if link != nil { body.append(contentsOf: "</a>".utf8) }
     }
+    if wrapped { body.append(contentsOf: "</span>".utf8) }
     return """
       <!doctype html><html><head><meta charset="utf-8">
       <meta name="color-scheme" content="light dark">
@@ -127,10 +144,25 @@ enum ReleaseNotesWebDocument {
       body { margin: 0; padding: 14px 20px; font: 13px/1.6 -apple-system, sans-serif;
         color: CanvasText; background: transparent; overflow-wrap: anywhere; }
       main { white-space: pre-wrap; }
+      main > span { display: inline-block; vertical-align: top; box-sizing: border-box; width: 100%; }
+      .heading { padding-block-start: 6px; }
       a { color: -apple-system-blue; }
       code { font-family: ui-monospace, monospace; font-size: 12px; }
       </style></head><body><main aria-label="Release Notes">\(String(decoding: body, as: UTF8.self))</main></body></html>
       """
+  }
+
+  private static func paragraphOpening(for run: ReleaseNotesContent.Run) -> String? {
+    guard let paragraph = run.style?.paragraph else { return nil }
+    if paragraph.headIndent > 0, paragraph.firstLineHeadIndent >= 0,
+      paragraph.firstLineHeadIndent <= paragraph.headIndent
+    {
+      let start = Int(min(paragraph.firstLineHeadIndent, 80))
+      let continuation = paragraph.firstLineHeadIndent == paragraph.headIndent
+      let marker = continuation ? 0 : (run.text.hasPrefix("• ") ? 10 : 14)
+      return #"<span style="padding-inline-start:\#(start + marker)px;text-indent:-\#(marker)px">"#
+    }
+    return paragraph.spacingBefore > 0 ? #"<span class="heading">"# : nil
   }
 
   private static func appendEscaped(

@@ -22,7 +22,7 @@ enum ReleaseNotesSourceCatalog {
       definitions = document.definitions
       definitionsByKey = document.definitions.reduce(into: [:]) { result, definition in
         for key in definition.keys + definition.homebrewTokens {
-          result[ReleaseNotesSourceCatalog.normalizedKey(key)] = definition
+          result[ReleaseNotesCatalogCodec.normalizedKey(key)] = definition
         }
       }
     }
@@ -133,7 +133,7 @@ enum ReleaseNotesSourceCatalog {
   static func releaseNotes(forHomebrewToken token: String, version: Version) -> App.Update
     .ReleaseNotes?
   {
-    releaseNotes(forKey: normalizedKey(token), version: version)
+    releaseNotes(forKey: token, version: version)
   }
 
   /// Resolving a missing catalog entry can open Electron configuration files.
@@ -148,7 +148,7 @@ enum ReleaseNotesSourceCatalog {
     allowNameFallback: Bool = true
   ) -> App.Update.ReleaseNotes? {
     if let releaseNotes = releaseNotes(
-      forKey: normalizedKey(bundle.bundleIdentifier),
+      forKey: bundle.bundleIdentifier,
       version: remoteVersion
     ) {
       return releaseNotes
@@ -156,7 +156,7 @@ enum ReleaseNotesSourceCatalog {
 
     if allowNameFallback,
       let releaseNotes = releaseNotes(
-        forKey: normalizedKey(bundle.name),
+        forKey: bundle.name,
         version: remoteVersion
       )
     {
@@ -172,16 +172,10 @@ enum ReleaseNotesSourceCatalog {
 
   private static func releaseNotes(forKey key: String, version: Version) -> App.Update.ReleaseNotes?
   {
-    let definition = state.withLock { state in
-      state.index.definitionsByKey[key]
-    }
-    guard let definition else { return nil }
-    guard !definition.capabilities.contains(.disabled) else { return nil }
-    guard let template = definition.urlTemplate,
-      let url = expandedURL(template, version: version)
-    else {
-      return nil
-    }
+    let key = ReleaseNotesCatalogCodec.normalizedKey(key)
+    guard let definition = state.withLock({ $0.index.definitionsByKey[key] }),
+      let url = definition.url(for: version.versionNumber)
+    else { return nil }
 
     let versionPrefix: String? =
       if definition.capabilities.contains(.exactVersion) {
@@ -200,6 +194,16 @@ enum ReleaseNotesSourceCatalog {
       } : nil
 
     if definition.capabilities.contains(.changelogHTML) {
+      // Warp indexes stable builds by year and omits their distribution suffix.
+      if url.host == "docs.warp.dev",
+        let match = versionPrefix?.wholeMatch(
+          of: /0\.(\d{4})\.\d{2}\.\d{2}\.\d{2}\.\d{2}\.stable_\d+/)
+      {
+        let build = versionPrefix?.components(separatedBy: ".stable_").first
+        return .changelog(
+          urls: [url.appending(component: "\(match.1).md")],
+          versionPrefix: build, allowsLatestFallback: false, fallbackHTML: nil)
+      }
       return .changelog(
         urls: [url],
         versionPrefix: versionPrefix,
@@ -213,55 +217,20 @@ enum ReleaseNotesSourceCatalog {
     return nil
   }
 
-  private static func expandedURL(_ template: String, version: Version) -> URL? {
-    let versionNumber = version.versionNumber.map {
-      $0.hasPrefix("v") ? String($0.dropFirst()) : $0
-    }
-    let major = versionNumber?.split(separator: ".", maxSplits: 1).first.map(String.init)
-    let majorMinor = versionNumber?.majorMinorVersionPrefix
-    var value = template
-    let replacements: [(placeholder: String, replacement: String?)] = [
-      ("{version}", versionNumber),
-      ("{version-dashes}", versionNumber?.replacingOccurrences(of: ".", with: "-")),
-      ("{major}", major),
-      ("{major-minor}", majorMinor),
-      ("{major-minor-dashes}", majorMinor?.replacingOccurrences(of: ".", with: "-")),
-      ("{major-minor-underscores}", majorMinor?.replacingOccurrences(of: ".", with: "_")),
-    ]
-    for replacement in replacements where value.contains(replacement.placeholder) {
-      guard let replacementValue = replacement.replacement else { return nil }
-      value = value.replacingOccurrences(of: replacement.placeholder, with: replacementValue)
-    }
-    return URL(string: value)
-  }
-
   static func releaseNotes(
     forSparkleReleaseNotesURL url: URL, bundle: App.Bundle, remoteVersion: Version
   ) -> App.Update.ReleaseNotes? {
-    let host = url.host?.lowercased() ?? ""
-    let path = url.path.lowercased()
-    guard host == "waydabber.github.io",
-      path == "/betterdisplay/changelog.html",
-      let tag = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-        .queryItems?
-        .first(where: { $0.name == "tag" })?
-        .value,
-      tag != "pre"
-    else {
-      return nil
-    }
-
-    guard let version = remoteVersion.versionNumber,
-      let apiURL = ReleaseNotesRemote.githubReleaseAPIURL(
-        owner: "waydabber", repository: "BetterDisplay", tag: "v\(version)")
-    else {
-      return nil
-    }
-
-    return .githubRelease(
-      apiURL: apiURL,
-      fallbackHTML: knownReleaseNotesHTML(forKey: "betterdisplay", version: remoteVersion)
-    )
+    guard url.isHTTPSWithoutCredentials, url.host?.lowercased() == "waydabber.github.io",
+      url.path.lowercased() == "/betterdisplay/changelog.html",
+      let version = remoteVersion.versionNumber,
+      let tag = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+        .first(where: { $0.name == "tag" })?.value,
+      tag == "v\(version)" || tag == version,
+      let source = releaseNotes(forKey: bundle.bundleIdentifier, version: remoteVersion),
+      case .githubRelease(let api, _) = source,
+      api.path.lowercased().hasPrefix("/repos/waydabber/betterdisplay/releases/tags/")
+    else { return nil }
+    return source
   }
 
   private static func knownReleaseNotesHTML(forKey key: String, version: Version) -> String? {
@@ -283,13 +252,33 @@ enum ReleaseNotesSourceCatalog {
       <p><a href="https://github.com/waydabber/BetterDisplay/releases/tag/v4.3.4">Full BetterDisplay v4.3.4 release notes</a></p>
       """
   }
+}
 
-  private static func normalizedKey(_ value: String) -> String {
-    value.lowercased().filter { character in
-      character.isLetter || character.isNumber
+extension ReleaseNotesCatalogCodec {
+  static func expandedURL(_ template: String, version: String?) -> URL? {
+    let versionNumber = version.map {
+      $0.hasPrefix("v") ? String($0.dropFirst()) : $0
     }
+    let major = versionNumber?.split(separator: ".", maxSplits: 1).first.map(String.init)
+    let majorMinor = versionNumber?.majorMinorVersionPrefix
+    var value = template
+    let replacements: [(placeholder: String, replacement: String?)] = [
+      ("{version}", versionNumber),
+      ("{version-dashes}", versionNumber?.replacingOccurrences(of: ".", with: "-")),
+      ("{major}", major),
+      ("{major-minor}", majorMinor),
+      ("{major-minor-dashes}", majorMinor?.replacingOccurrences(of: ".", with: "-")),
+      ("{major-minor-underscores}", majorMinor?.replacingOccurrences(of: ".", with: "_")),
+    ]
+    for replacement in replacements where value.contains(replacement.placeholder) {
+      guard let replacementValue = replacement.replacement else { return nil }
+      value = value.replacingOccurrences(of: replacement.placeholder, with: replacementValue)
+    }
+    guard !value.contains("{"), !value.contains("}"), let url = URL(string: value),
+      url.isHTTPSWithoutCredentials
+    else { return nil }
+    return url
   }
-
 }
 
 extension String {

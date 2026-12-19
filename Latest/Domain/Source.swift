@@ -56,8 +56,6 @@ extension App {
 
 extension App.Source {
   /// Possible states for whether a source is supported by the app.
-  // Referenced by supportState and presentation; the analyzer misses contextual cases.
-  // swiftlint:disable:next unused_declaration
   enum SupportState: Sendable {
     /// Latest can perform updates for this installation, possibly with prerequisites.
     case full

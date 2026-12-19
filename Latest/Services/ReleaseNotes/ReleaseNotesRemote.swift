@@ -7,8 +7,8 @@ import Foundation
 struct ReleaseNotesRemote: Sendable {
   static let shared = ReleaseNotesRemote(loader: URLSessionReleaseNotesHTTPDataLoader())
 
-  private let htmlCache = ReleaseNotesHTMLCache()
-  private let githubCache = ReleaseNotesGitHubCache()
+  private let htmlCache = ReleaseNotesResponseCache<String>()
+  private let githubCache = ReleaseNotesResponseCache<Data>()
   private let loader: any ReleaseNotesHTTPDataLoading
 
   init(loader: any ReleaseNotesHTTPDataLoading) {
@@ -51,19 +51,19 @@ struct ReleaseNotesRemote: Sendable {
     }
 
     guard !Task.isCancelled else { return .failure(CancellationError()) }
-    if let pageSource,
-      let notes = await githubReleasePageNotes(
-        fromAPIURL: pageSource, relevantVersion: relevantVersion)
+    if let pageSource, let page = Self.githubReleaseWebURL(fromAPIURL: pageSource),
+      let html = try? await fetchHTML(from: page), !Task.isCancelled,
+      let body = Self.githubReleaseBodyHTML(fromHTML: html),
+      let notes = await githubReleaseNotes(
+        fromBody: body, title: nil, baseURL: page, relevantVersion: relevantVersion)
     {
       return .success(notes)
     }
     guard !Task.isCancelled else { return .failure(CancellationError()) }
     guard let fallbackHTML else { return .failure(failure) }
-    return await ReleaseNotesMarkup.attributedStringByPreparingOffMain(
+    return ReleaseNotesMarkup.attributedString(
       from: fallbackHTML, baseURL: nil, relevantVersion: relevantVersion
-    ).map {
-      ResolvedReleaseNotes(content: $0, quality: .degraded, provenance: .bundledFallback)
-    }
+    ).map { ResolvedReleaseNotes(content: $0, quality: .degraded, provenance: .bundledFallback) }
   }
 
   private func githubReleaseNotes(
@@ -71,73 +71,21 @@ struct ReleaseNotesRemote: Sendable {
   ) async -> ResolvedReleaseNotes? {
     let body = Self.deduplicating(
       title: title, in: body.trimmingCharacters(in: .whitespacesAndNewlines))
-    if let releaseNotes = await githubReleaseNotes(
-      fromUsefulMarkup: body, title: title, baseURL: baseURL, relevantVersion: relevantVersion)
+    if let content = ReleaseNotesMarkup.githubContent(
+      from: body, title: title, baseURL: baseURL, relevantVersion: relevantVersion)
     {
-      return releaseNotes
+      return ResolvedReleaseNotes(content: content, quality: .genuine, provenance: .githubRelease)
     }
-
-    return await linkedReleaseNotes(
-      fromMarkup: body, baseURL: baseURL, relevantVersion: relevantVersion)
-  }
-
-  private func githubReleasePageNotes(fromAPIURL apiURL: URL, relevantVersion: String?) async
-    -> ResolvedReleaseNotes?
-  {
-    guard let webURL = Self.githubReleaseWebURL(fromAPIURL: apiURL),
-      let html = try? await fetchHTML(from: webURL)
-    else {
-      return nil
-    }
-    guard !Task.isCancelled, let bodyHTML = Self.githubReleaseBodyHTML(fromHTML: html) else {
-      return nil
-    }
-
-    if let releaseNotes = await githubReleaseNotes(
-      fromUsefulMarkup: bodyHTML, title: nil, baseURL: webURL, relevantVersion: relevantVersion)
-    {
-      return releaseNotes
-    }
-
-    return await linkedReleaseNotes(
-      fromMarkup: bodyHTML, baseURL: webURL, relevantVersion: relevantVersion)
-  }
-
-  private func githubReleaseNotes(
-    fromUsefulMarkup markup: String, title: String?, baseURL: URL?, relevantVersion: String?
-  ) async -> ResolvedReleaseNotes? {
-    guard
-      let releaseNotes = await ReleaseNotesMarkup.githubAttributedStringByPreparingOffMain(
-        from: markup,
-        title: title,
-        baseURL: baseURL,
-        relevantVersion: relevantVersion
-      )
-    else { return nil }
-    return try? releaseNotes.get().mapToResolved(quality: .genuine, provenance: .githubRelease)
-  }
-
-  private func linkedReleaseNotes(
-    fromMarkup markup: String, baseURL: URL?, relevantVersion: String?
-  ) async -> ResolvedReleaseNotes? {
     guard !Task.isCancelled,
-      let linkedURL = ReleaseNotesMarkup.firstReleaseNotesURL(in: markup, baseURL: baseURL),
-      linkedURL != baseURL,
-      let linkedHTML = try? await fetchHTML(from: linkedURL)
-    else {
-      return nil
-    }
-
-    if let result = await ReleaseNotesMarkup.attributedStringFromChangelogByPreparingOffMain(
-      fromHTML: linkedHTML,
-      baseURL: linkedURL,
-      relevantVersion: relevantVersion,
-      allowFirstSectionFallback: false
-    ) {
-      return try? result.get().mapToResolved(quality: .genuine, provenance: .changelog)
-    }
-
-    return nil
+      let url = ReleaseNotesMarkup.firstReleaseNotesURL(
+        in: body, baseURL: baseURL, version: relevantVersion), url != baseURL,
+      let linked = await fetchChangelogContent(
+        from: [url], versionPrefix: relevantVersion, allowsLatestFallback: false),
+      let content = try? ReleaseNotesMarkup.attributedString(
+        from: linked.text, baseURL: linked.baseURL
+      ).get()
+    else { return nil }
+    return ResolvedReleaseNotes(content: content, quality: .genuine, provenance: .changelog)
   }
 
   @concurrent
@@ -174,36 +122,29 @@ struct ReleaseNotesRemote: Sendable {
   private func changelogContent(
     fromHTML html: String, url: URL, versionPrefix: String?, allowsLatestFallback: Bool
   ) async -> ChangelogContent? {
-    func content(in page: String, at url: URL, allowFirstSection: Bool) -> ChangelogContent? {
-      guard !Task.isCancelled else { return nil }
-      func text() -> String? {
-        ReleaseNotesMarkup.relevantChangelogText(
-          fromHTML: page, version: versionPrefix, pageURL: url,
-          allowFirstSectionFallback: allowFirstSection)
-      }
-      func article() -> String? {
-        ReleaseNotesMarkup.releaseContentHTML(fromHTML: page, version: versionPrefix, pageURL: url)
-      }
-      let prefersText = ReleaseNotesMarkup.usesSourceSpecificTextExtraction(for: url)
-      let selected = prefersText ? text() ?? article() : article() ?? text()
-      return selected.map { ChangelogContent(text: $0, baseURL: url) }
+    guard !Task.isCancelled else { return nil }
+    if let selected = ReleaseNotesMarkup.relevantChangelogText(
+      fromHTML: html, version: versionPrefix, pageURL: url,
+      allowFirstSectionFallback: allowsLatestFallback)
+    {
+      return ChangelogContent(text: selected, baseURL: url)
     }
+    return await linkedChangelog(in: html, at: url, version: versionPrefix)
+  }
 
-    // Use the same platform and version rules on the index and a linked page.
-    if let selected = content(in: html, at: url, allowFirstSection: allowsLatestFallback) {
-      return selected
-    }
+  func linkedChangelog(in html: String, at url: URL, version: String?) async -> ChangelogContent? {
     guard !Task.isCancelled,
-      let linkedURL = ReleaseNotesMarkup.linkedChangelogURL(
-        fromHTML: html, version: versionPrefix, pageURL: url),
-      linkedURL != url,
-      let linkedHTML = try? await fetchHTML(from: linkedURL)
+      let link = ReleaseNotesMarkup.linkedChangelogURL(
+        fromHTML: html, version: version, pageURL: url),
+      link != url, let page = try? await fetchHTML(from: link), !Task.isCancelled,
+      let selected = ReleaseNotesMarkup.relevantChangelogText(
+        fromHTML: page, version: version, pageURL: link, allowFirstSectionFallback: false)
     else { return nil }
-    return content(in: linkedHTML, at: linkedURL, allowFirstSection: false)
+    return ChangelogContent(text: selected, baseURL: link)
   }
 
   func fetchHTML(from url: URL) async throws -> String {
-    try await htmlCache.html(for: url) {
+    try await htmlCache.value(for: url) {
       do {
         return try await ReleaseNotesFetcher(loader: loader).fetchMarkup(from: url)
       } catch is ReleaseNotesFetchError {
@@ -214,12 +155,12 @@ struct ReleaseNotesRemote: Sendable {
 
   private func fetchGitHubReleaseData(from url: URL) async throws -> Data {
     guard url.isHTTPSWithoutCredentials else { throw FetchHTMLError.unusableText }
-    return try await githubCache.data(for: url) {
+    return try await githubCache.value(for: url) {
       var request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 6)
       request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
       request.setValue("Latest", forHTTPHeaderField: "User-Agent")
 
-      let limit = ReleaseNotesCandidateScorer.maximumMarkupSize
+      let limit = ReleaseNotesFetcher.maximumMarkupSize
       let result = try await loader.load(request, maximumResponseSize: limit)
       guard let response = result.response as? HTTPURLResponse,
         response.url?.isHTTPSWithoutCredentials == true
