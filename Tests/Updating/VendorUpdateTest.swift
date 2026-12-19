@@ -117,11 +117,12 @@ extension VendorUpdateTest {
         minimumOSVersion: nil, source: source, date: nil, releaseNotes: nil,
         updateAction: .individual { _ in calls.withLock { $0 += 1 } })
       let app = App(bundle: bundle, update: .success(update), isIgnored: false)
+      XCTAssertEqual(app.source.supportState, .full)
       XCTAssertTrue(app.usesBuiltInUpdater)
       XCTAssertFalse(app.allowsBulkUpdate)
       let counts = AvailableUpdateCounts([app])
       XCTAssertEqual(counts.total, 1)
-      XCTAssertEqual(counts.builtIn, 1)
+      XCTAssertEqual(counts.inApp, 1)
       XCTAssertEqual(counts.bulk, 0)
       update.updateAction.perform(with: bundle, isBulkUpdate: true)
       XCTAssertEqual(calls.withLock { $0 }, 0)
@@ -203,6 +204,52 @@ extension VendorUpdateTest {
     XCTAssertEqual(workspace.openedURLs.count, VendorPackage.allCases.count + 2)
     XCTAssertTrue(workspace.openedApplicationURLs.isEmpty)
     XCTAssertEqual(calls.withLock { $0 }, 0)
+  }
+
+  @MainActor
+  func testDiscordStaysSupportedWhileWaitingForDownloadAndAfterUpdating() async throws {
+    let launcher = try folder().appending(path: "Discord.app")
+    let config = launcher.appending(path: "Contents/Resources/launcher.conf")
+    try FileManager.default.createDirectory(
+      at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(#"channel = "stable""#.utf8).write(to: config)
+    let record = Data(
+      #"""
+      {"token":"discord","version":"999.0.1","artifacts":[{"app":["Discord.app"]}],"depends_on":{}}
+      """#.utf8)
+    let entry = try JSONDecoder().decode(UpdateRepository.Entry.self, from: record)
+    let repository = UpdateRepositoryReuseCache {
+      .init(entries: [entry], unsupportedBundleIdentifiers: [], expiresAt: .distantFuture)
+    }.repository()
+    let settings = try isolatedAppListSettings(for: self)
+    settings.includeAppsWithLimitedSupport = false
+    func check(_ version: String) async throws -> App {
+      let bundle = application(.discord, launcher, version)
+      let update = try await HomebrewUpdateChecker(with: bundle, repository: repository).check()
+      return App(bundle: bundle, update: .success(update), isIgnored: false)
+    }
+    for number in ["999.0.0", "999.0.1", "999.0.2"] {
+      let app = try await check(number)
+      let hasUpdate = number == "999.0.0"
+      XCTAssertEqual(app.source, .vendorDownload)
+      XCTAssertEqual(app.source.supportState, .full)
+      XCTAssertEqual(app.localizedSupportStatus, App.Source.SupportState.full.label)
+      XCTAssertEqual(app.updateAvailable, hasUpdate)
+      XCTAssertEqual(
+        UpdateActionPresentation.make(for: app, progressState: .none), hasUpdate ? .update : .open)
+      XCTAssertTrue(app.opensExternalUpdater)
+      XCTAssertFalse(app.usesBuiltInUpdater)
+      XCTAssertFalse(app.allowsBulkUpdate)
+      let snapshot = AppListSnapshot(withApps: [app], filterQuery: nil, settings: settings)
+      XCTAssertEqual(snapshot.sections.flatMap(\.apps), [app])
+      XCTAssertEqual(AvailableUpdateCounts([app]).inApp, hasUpdate ? 1 : 0)
+      XCTAssertEqual(AvailableUpdateCounts([app]).bulk, 0)
+    }
+    try Data(#"channel = "canary""#.utf8).write(to: config)
+    let unsupported = try await check("999.0.0")
+    XCTAssertEqual(unsupported.source.supportState, .limited)
+    XCTAssertEqual(AvailableUpdateCounts([unsupported]).inApp, 0)
+    XCTAssertEqual(App.Source.guidedInstaller.supportState, .limited)
   }
 
   func testDiscordRequiresAClosedAppOrOneStableHostAndExactStagedVersion() throws {
@@ -351,7 +398,8 @@ extension VendorUpdateTest {
           from: record("obsidian-release"), includesEarlyAccess: early)
         let result = try ObsidianUpdate.update(for: bundle, release: release)
         if release.isEarlyAccess {
-          XCTAssertTrue([.vendor, .restart].contains(result.source))
+          let compatible = try ObsidianUpdate.installerIsCompatible(bundle, with: release)
+          XCTAssertEqual(result.source.supportState, compatible ? .full : .limited)
         }
         XCTAssertTrue(VendorApplication.obsidian.validates(bundle.fileURL))
         inventory.append(App(bundle: bundle, update: .success(result), isIgnored: false))
@@ -486,7 +534,7 @@ extension VendorUpdateTest {
           try update.verifyBeforeRestart(app)
           XCTAssertEqual(result.source, update.source)
         } else {
-          XCTAssertEqual(result.source, .homebrew)
+          XCTAssertEqual(result.source, token == "discord" ? .vendorDownload : .homebrew)
           XCTAssertFalse(result.usesBuiltInUpdater)
         }
       }

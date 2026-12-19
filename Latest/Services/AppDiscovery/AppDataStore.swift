@@ -10,13 +10,13 @@ struct AppListUpdate: Sendable {
 /// The Dock and Update All command must describe the same inventory.
 struct AvailableUpdateCounts: Equatable, Sendable {
   private(set) var total = 0
-  private(set) var builtIn = 0
+  private(set) var inApp = 0
   private(set) var bulk = 0
 
   init(_ apps: some Sequence<App>) {
     for app in apps where app.updateAvailable && !app.isIgnored {
       total += 1
-      if app.usesBuiltInUpdater { builtIn += 1 }
+      if app.supportsInAppUpdates { inApp += 1 }
       if app.allowsBulkUpdate { bulk += 1 }
     }
   }

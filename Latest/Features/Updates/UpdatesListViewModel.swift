@@ -214,7 +214,7 @@ final class UpdatesListViewModel {
   }
 
   private func updateDockBadge() {
-    let count = preferences.includeLimited ? counts.total : counts.builtIn
+    let count = preferences.includeLimited ? counts.total : counts.inApp
     guard count != badgeCount else { return }
     badgeCount = count
     workspace.setDockBadge(count == 0 ? nil : count.formatted(.number.grouping(.never)))

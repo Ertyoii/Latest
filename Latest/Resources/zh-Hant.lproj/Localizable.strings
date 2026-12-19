@@ -108,7 +108,7 @@
 "RevealComponent" = "在 Finder 中顯示";
 "CompanionApps" = "相關元件";
 "GuidedSupportDescription" = "Latest 會下載並驗證官方安裝程式。請依照廠商指示完成安裝，Latest 隨後會檢查已安裝的版本。";
-"LaunchSupportDescription" = "App 已關閉，簽署過的更新已就緒。Latest 可以透過原啟動程式開啟 App 並核對實際執行的版本。";
+"LaunchSupportDescription" = "簽署過的更新已就緒。從 Latest 開啟 App 即可套用更新並核對版本。「全部更新」會略過此操作。";
 "RestartSupportDescription" = "App 已下載更新。Latest 可以重新啟動 App 並核對版本。「全部更新」會略過此操作。";
 "PackageSupportDescription" = "經你確認後，Latest 可以安裝廠商簽署的更新套件。請單獨更新此 App，「全部更新」會略過它。";
 "ManagedCaskDescription" = "此 App 由 Homebrew 管理。Latest 可以透過 Homebrew 升級並核對安裝版本。";
@@ -128,8 +128,10 @@
 "RestartAction" = "重新啟動";
 "OfficialInstaller" = "安裝程式";
 "ViewForkReleases" = "查看發行版本";
-"DiscordSupport" = "Discord 會自行下載更新。新版準備好後，重新整理 Latest 即可開啟或重新啟動 Discord 並核對版本。";
-"ObsidianSupport" = "請在 Obsidian 中下載搶先體驗版，然後重新整理 Latest。若桌面安裝程式版本過舊，請使用官方安裝程式。";
+"DiscordSupport" = "Discord 會自行下載更新。簽署過的更新就緒後，重新整理 Latest 即可開啟或重新啟動 Discord 並核對版本。「全部更新」會略過此操作。";
+"ObsidianSupport" = "請先在 Obsidian 中下載搶先體驗版更新。保持 Obsidian 執行，重新整理 Latest 即可重新啟動 Obsidian 並核對版本。「全部更新」會略過此操作。";
+"ObsidianInstallerSupport" = "此版本需要較新的桌面安裝程式。請先從 Obsidian 官網下載並安裝最新版桌面 App。";
+"SparkleInformationSupport" = "Latest 可以安裝一般更新。開發者僅提供此版本的升級說明，請單獨開啟查看升級方式。";
 "AcrobatSupport" = "Latest 會檢查此 App 登記的 Adobe 更新管道。請開啟 Acrobat，選擇「說明」→「檢查更新」。";
 "MagicianSupport" = "Latest 從 Homebrew 查詢 Mac App 版本。請在 Samsung Magician 中更新 App。硬碟韌體需另外管理。";
 "KindleSupport" = "Amazon 一併提供 Send to Kindle 和 USB File Manager。請從 Amazon 下載 Mac 安裝程式來更新整套 App。";

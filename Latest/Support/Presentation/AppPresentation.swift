@@ -179,7 +179,8 @@ enum UpdateActionTitle {
 
 extension App {
   var opensExternalUpdater: Bool {
-    (source == .vendor || source == .homebrew || source == .guidedInstaller)
+    (source == .vendor || source == .homebrew || source == .guidedInstaller
+      || source == .vendorDownload)
       && externalUpdaterName != nil
   }
 }

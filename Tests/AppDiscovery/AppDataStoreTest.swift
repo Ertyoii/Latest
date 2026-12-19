@@ -352,14 +352,14 @@ final class AppDataStoreTest: XCTestCase {
     store.setIgnoredState(true, for: stale)
     XCTAssertTrue(store.apps.allSatisfy(\.isIgnored))
     XCTAssertTrue(store.updatableApps.isEmpty)
-    XCTAssertEqual(store.updateCounts.builtIn, 0)
+    XCTAssertEqual(store.updateCounts.inApp, 0)
     let sibling = try XCTUnwrap(store.apps.first { $0.identifier == bundles[1].identifier })
     store.setIgnoredState(true, for: sibling)
     XCTAssertTrue(store.app(at: sibling.identifier) === sibling)
     store.setIgnoredState(false, for: stale)
     XCTAssertTrue(store.apps.allSatisfy { !$0.isIgnored })
     XCTAssertEqual(store.updatableApps.count, 2)
-    XCTAssertEqual(store.updateCounts.builtIn, 2)
+    XCTAssertEqual(store.updateCounts.inApp, 2)
 
     store.set(appBundles: [bundles[1]], checkingGeneration: 1)
     // The visible settled row may outlive its entry in the current discovery set.
@@ -709,7 +709,7 @@ extension AppDataStoreTest {
       for: bundle)
     let counts = store.updateCounts
     XCTAssertEqual(counts.total, 1)
-    XCTAssertEqual(counts.builtIn, 0)
+    XCTAssertEqual(counts.inApp, 0)
     XCTAssertTrue(store.updatableApps.isEmpty)
   }
 }

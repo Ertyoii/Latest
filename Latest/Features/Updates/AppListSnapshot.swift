@@ -217,8 +217,7 @@ struct AppListSnapshot {
         continue
       }
 
-      // Filter apps not using the builtin updater
-      if !includeAppsWithLimitedSupport && app.updateAvailable && !app.usesBuiltInUpdater {
+      if !includeAppsWithLimitedSupport && app.updateAvailable && !app.supportsInAppUpdates {
         continue
       }
 
