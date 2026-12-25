@@ -12,12 +12,22 @@ import Foundation
 enum AppStoreUpdateSettings: String {
   static let updatesPage = URL(string: "macappstore://apps.apple.com/updates")!
 
-  /// Whether app store updates should always be performed manually.
+  /// Send updates to the App Store instead of using Latest's installer.
   case alwaysPerformManualUpdates = "AlwaysPerformManualUpdates"
 
-  /// Whether the setting is active.
-  var active: Bool {
-    get { UserDefaults.standard.bool(forKey: rawValue) }
-    nonmutating set { UserDefaults.standard.set(newValue, forKey: rawValue) }
+  /// Only applies to an individual update explicitly sent to the App Store.
+  case pressUpdateInAppStore = "PressUpdateInAppStore"
+
+  enum Installer: Sendable {
+    case latest
+    case appStore
+    case assistedAppStore
+  }
+
+  static func installer(in defaults: UserDefaults = .standard) -> Installer {
+    guard defaults.bool(forKey: alwaysPerformManualUpdates.rawValue) else { return .latest }
+    guard #available(macOS 27.3, *), defaults.bool(forKey: pressUpdateInAppStore.rawValue)
+    else { return .appStore }
+    return .assistedAppStore
   }
 }

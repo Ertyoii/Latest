@@ -129,14 +129,6 @@ class AppStoreUpdateCheckerTest: XCTestCase {
 
   @MainActor
   func testNativeActionKeepsItsCapabilityWhenCheckedUnderManualPreference() async throws {
-    let defaults = UserDefaults.standard
-    let previousArguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
-    defer { defaults.setVolatileDomain(previousArguments, forName: UserDefaults.argumentDomain) }
-    var arguments = previousArguments
-    arguments[AppStoreUpdateSettings.alwaysPerformManualUpdates.rawValue] = true
-    // Override only this test host's volatile domain; never persist the user's preference.
-    defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
-    XCTAssertTrue(AppStoreUpdateSettings.alwaysPerformManualUpdates.active)
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [AppStoreLookupURLProtocol.self]
     let session = URLSession(configuration: configuration)
@@ -145,7 +137,9 @@ class AppStoreUpdateCheckerTest: XCTestCase {
       version: Version(versionNumber: "1", buildNumber: nil), name: "Native",
       bundleIdentifier: "com.example.native.\(UUID())", fileURL: temporaryAppURL(),
       source: .appStore)
-    let update = try await AppStoreUpdateChecker(with: app, session: session).check()
+    let update = try await AppStoreUpdateChecker(
+      with: app, session: session, installer: { .appStore }
+    ).check()
     guard case .builtIn = update.updateAction else {
       return XCTFail(
         "A native app must retain its update capability when manual mode later changes")
@@ -156,11 +150,57 @@ class AppStoreUpdateCheckerTest: XCTestCase {
     let wrapped = App.Bundle(
       version: app.version, name: "Wrapped", bundleIdentifier: "com.example.wrapped.\(UUID())",
       fileURL: wrappedURL, source: .appStore)
-    let wrappedUpdate = try await AppStoreUpdateChecker(with: wrapped, session: session)
-      .check()
+    let wrappedUpdate = try await AppStoreUpdateChecker(
+      with: wrapped, session: session, installer: { .appStore }
+    )
+    .check()
     guard case .external = wrappedUpdate.updateAction else {
       return XCTFail("Wrapped iOS apps must keep their external-only capability")
     }
+  }
+
+  @MainActor
+  func testInspectAndInstallDispatchSeparateActionsForTheSameCheckedProduct() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AppStoreLookupURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let bundle = App.Bundle(
+      version: Version(versionNumber: "1", buildNumber: nil), name: "Native",
+      bundleIdentifier: "com.example.preview.\(UUID())", fileURL: temporaryAppURL(),
+      source: .appStore)
+    let preference = Mutex(AppStoreUpdateSettings.Installer.latest)
+    let intents = Mutex([AppStoreUpdateButton.Intent]())
+    let checker = AppStoreUpdateChecker(
+      with: bundle, session: session, installer: { preference.withLock { $0 } },
+      handoff: { app, entry, intent in
+        XCTAssertTrue(app === bundle)
+        XCTAssertEqual(entry.appStoreIdentifier, 302_584_613)
+        XCTAssertEqual(entry.storeName, "Sample")
+        XCTAssertEqual(entry.developerName, "Sample Inc.")
+        intents.withLock { $0.append(intent) }
+      })
+    let update = try await checker.check()
+    guard case .builtIn(let preview?, _) = update.updateAction else {
+      return XCTFail("The native product must have a read-only preview.")
+    }
+    let app = App(bundle: bundle, update: .success(update), isIgnored: false)
+    let queue = UpdateQueue.shared
+    let service = AppUpdateService(queue: queue)
+    let wasSuspended = queue.isSuspended
+    queue.isSuspended = true
+    defer {
+      queue.cancelUpdate(for: bundle.identifier)
+      queue.isSuspended = wasSuspended
+    }
+    XCTAssertTrue(intents.withLock { $0.isEmpty })
+    preview(bundle)
+    XCTAssertEqual(intents.withLock { $0 }, [.inspect])
+    preference.withLock { $0 = .assistedAppStore }
+    XCTAssertFalse(service.isUpdating(app))
+    service.update(app)
+    XCTAssertEqual(intents.withLock { $0 }, [.inspect, .update])
+    XCTAssertFalse(service.isUpdating(app))
   }
 
   @MainActor
@@ -173,17 +213,16 @@ class AppStoreUpdateCheckerTest: XCTestCase {
       version: Version(versionNumber: "1", buildNumber: nil), name: "Native",
       bundleIdentifier: "com.example.store.\(UUID())", fileURL: temporaryAppURL(), source: .appStore
     )
-    let update = try await AppStoreUpdateChecker(with: bundle, session: session).check()
+    let update = try await AppStoreUpdateChecker(
+      with: bundle, session: session, installer: { .latest }
+    ).check()
     let app = App(bundle: bundle, update: .success(update), isIgnored: false)
     let queue = UpdateQueue.shared
     let suspended = queue.isSuspended
-    let manual = AppStoreUpdateSettings.alwaysPerformManualUpdates.active
     queue.isSuspended = true
-    AppStoreUpdateSettings.alwaysPerformManualUpdates.active = false
     defer {
       queue.cancelUpdate(for: bundle.identifier)
       queue.isSuspended = suspended
-      AppStoreUpdateSettings.alwaysPerformManualUpdates.active = manual
     }
     let service = AppUpdateService(queue: queue)
     service.update(app)
@@ -704,6 +743,7 @@ private final class AppStoreLookupURLProtocol: URLProtocol, @unchecked Sendable 
     let version = entity == "desktopSoftware" ? (fresh ? "7.68" : "7.67") : "7.68.1"
     let body = """
       {"results":[{"version":"\(version)","minimumOsVersion":"14.0","bundleId":"\(bundleID)",
+      "trackName":"Sample","artistName":"Sample Inc.",
       "releaseNotes":"- Fixed launch.<br>- Improved sync.<br />Thanks for updating.",
       "currentVersionReleaseDate":"2026-10-02T03:19:36Z",
       "trackViewUrl":"https://apps.apple.com/us/app/id302584613","trackId":302584613}]}

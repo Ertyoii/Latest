@@ -174,12 +174,28 @@ struct AppStoreUpdateChecker: Sendable {
 
   // MARK: - Update Check
 
-  init(with app: App.Bundle, session: URLSession = .shared) {
+  typealias Handoff = @Sendable (App.Bundle, AppStoreEntry, AppStoreUpdateButton.Intent) -> Void
+
+  init(
+    with app: App.Bundle, session: URLSession = .shared,
+    installer: @escaping @Sendable () -> AppStoreUpdateSettings.Installer = {
+      AppStoreUpdateSettings.installer()
+    },
+    handoff: @escaping Handoff = { app, entry, intent in
+      Task { @MainActor in
+        await AppStoreHandoff.shared.start(app: app, entry: entry, intent: intent)
+      }
+    }
+  ) {
+    self.handoff = handoff
+    self.installer = installer
     self.app = app
     self.lookupClient = AppStoreLookupClient(session: session)
   }
 
   private let lookupClient: AppStoreLookupClient
+  private let installer: @Sendable () -> AppStoreUpdateSettings.Installer
+  private let handoff: Handoff
 
   /// The bundle to be checked for updates.
   private let app: App.Bundle
@@ -276,26 +292,26 @@ extension AppStoreUpdateChecker {
             Self.openAppStorePage(for: entry)
           })
       } else {
-        // Native capability is stable; updateApp reads the preference when invoked.
-        .builtIn(block: { app in
-          Self.updateApp(app, entry: entry)
-        })
-
+        // Read the user's choice when they click, even if the check ran earlier.
+        .builtIn(
+          preview: { [handoff] app in handoff(app, entry, .inspect) },
+          block: { [installer, handoff] app in
+            switch installer() {
+            case .latest:
+              AppStoreUpdater.enqueueUpdate(
+                for: app, appStoreIdentifier: entry.appStoreIdentifier, pageURL: entry.pageURL,
+                targetVersion: entry.versionNumber)
+            case .appStore:
+              Self.openAppStorePage(for: entry)
+            case .assistedAppStore:
+              handoff(app, entry, .update)
+            }
+          })
       }
 
     return App.Update(
       app: self.app, remoteVersion: version, minimumOSVersion: entry.minimumOSVersion,
       source: .appStore, date: entry.date, releaseNotes: entry.releaseNotes, updateAction: action)
-  }
-
-  private static func updateApp(_ app: App.Bundle, entry: AppStoreEntry) {
-    if AppStoreUpdateSettings.alwaysPerformManualUpdates.active {
-      openAppStorePage(for: entry)
-      return
-    }
-    AppStoreUpdater.enqueueUpdate(
-      for: app, appStoreIdentifier: entry.appStoreIdentifier, pageURL: entry.pageURL,
-      targetVersion: entry.versionNumber)
   }
 
   private static func openAppStorePage(for entry: AppStoreEntry) {
@@ -318,6 +334,8 @@ private struct EntryList: Decodable {
 struct AppStoreEntry: Decodable, Sendable {
 
   let bundleIdentifier: String
+  let storeName: String?
+  let developerName: String?
 
   /// The version number of the entry.
   let versionNumber: String
@@ -341,6 +359,8 @@ struct AppStoreEntry: Decodable, Sendable {
 
   enum CodingKeys: String, CodingKey {
     case bundleIdentifier = "bundleId"
+    case storeName = "trackName"
+    case developerName = "artistName"
     case versionNumber = "version"
     case releaseNotes = "releaseNotes"
     case date = "currentVersionReleaseDate"
@@ -353,6 +373,8 @@ struct AppStoreEntry: Decodable, Sendable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
 
     self.bundleIdentifier = try container.decode(String.self, forKey: .bundleIdentifier)
+    self.storeName = try? container.decode(String.self, forKey: .storeName)
+    self.developerName = try? container.decode(String.self, forKey: .developerName)
     self.versionNumber = try container.decode(String.self, forKey: .versionNumber)
 
     let releaseNotes = try container.decodeIfPresent(String.self, forKey: .releaseNotes)
@@ -395,7 +417,8 @@ struct AppStoreEntry: Decodable, Sendable {
 
   var cacheCost: Int {
     bundleIdentifier.utf8.count + versionNumber.utf8.count + pageURL.absoluteString.utf8.count
-      + (releaseNotesContent?.utf8.count ?? 0)
+      + (releaseNotesContent?.utf8.count ?? 0) + (storeName?.utf8.count ?? 0)
+      + (developerName?.utf8.count ?? 0)
   }
 
 }

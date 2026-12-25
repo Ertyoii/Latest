@@ -135,7 +135,8 @@ extension App.Update {
   enum Action: Sendable {
 
     /// The update will be performed within this app.
-    case builtIn(block: UpdateAction)
+    /// An optional preview may inspect the target, but must never start an installation.
+    case builtIn(preview: UpdateAction? = nil, block: UpdateAction)
 
     /// Requires explicit intent for this app, e.g. interrupting an active call.
     case individual(block: UpdateAction)
@@ -146,7 +147,7 @@ extension App.Update {
     /// Performs the update for the given bundle.
     func perform(with bundle: App.Bundle, isBulkUpdate: Bool) {
       switch self {
-      case .builtIn(let block):
+      case .builtIn(_, let block):
         block(bundle)
       case .individual(let block), .external(_, let block):
         if !isBulkUpdate { block(bundle) }

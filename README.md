@@ -79,6 +79,18 @@ The detail header updates immediately. Keyboard navigation waits for selection t
 
 Update All skips individual confirmations, restart and launch actions, and vendor installer handoffs. A failed vendor update offers a retry and a link to the vendor’s website. See [vendor update checks](docs/VendorUpdates.md) for the read-only validation procedure.
 
+### Let the App Store install updates
+
+Choose **Settings → General → Install App Store updates with → App Store**. By default, you finish the update in the App Store. This setting leaves earlier entries in Updated Recently unchanged.
+
+On macOS 27.3 or later you can optionally enable **Start individual updates with one click**. Choose **Request App Store Access…** and grant access only to **App Store** using [Choose Apps](https://support.apple.com/en-us/149699). Keep Latest in front while it checks the update. You can leave the other app running. If the App Store asks you to quit it, save your work before continuing.
+
+- To test a pending update safely, right-click **Update** in the detail pane and choose **Check Without Updating**. Latest requests the product page in the background and checks the button without pressing it.
+- To proceed, click **Update** in Latest. It repeats the checks and tries to press the verified button once. You do not need to open the App Store first. Apple may bring a sign-in or confirmation dialog forward.
+- If Latest cannot verify the button or the result, use **Open App Store** to check manually. A sent request does not confirm installation. Apple controls update history.
+
+This option covers single native Mac apps. Bulk updates and wrapped iOS apps still require manual action in the App Store. Turn off one-click updates to return to manual mode, or choose **Latest** to use the original installer.
+
 ## Release notes
 
 The bundled [Latest Dev notes](Latest/Resources/LatestReleaseNotes.json) match the installed version exactly. The release menu opens this fork’s GitHub releases. Automatic self-updates require a signed appcast.

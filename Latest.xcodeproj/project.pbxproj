@@ -38,6 +38,8 @@
 		5039DE8722CA39C60088B39B /* UpdateOperation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5039DE8622CA39C60088B39B /* UpdateOperation.swift */; };
 		5039DE8D22CAA2790088B39B /* AppStoreUpdateOperation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5039DE8C22CAA2790088B39B /* AppStoreUpdateOperation.swift */; };
 		531202012FC0000000000002 /* AppStoreUpdateOffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 531202012FC0000000000001 /* AppStoreUpdateOffer.swift */; };
+		532612190200000000000002 /* AppStoreHandoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = 532612190200000000000001 /* AppStoreHandoff.swift */; };
+		532612190100000000000002 /* AppStoreUpdateButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 532612190100000000000001 /* AppStoreUpdateButton.swift */; };
 		503A5C0D2F14528500471DAA /* UpdateInstallHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 503A5C0B2F14527800471DAA /* UpdateInstallHelper.swift */; };
 		5040D45C28DBB753009BF379 /* HomebrewUpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5040D45A28DBB753009BF379 /* HomebrewUpdateChecker.swift */; };
 		69A75EB1604DEF613442F3DF /* StandaloneCask.swift in Sources */ = {isa = PBXBuildFile; fileRef = BABDFA16997BCBA8C7DEDB48 /* StandaloneCask.swift */; };
@@ -66,6 +68,7 @@
 		508605292E78B077009235D2 /* App.icon in Resources */ = {isa = PBXBuildFile; fileRef = 508605282E78B077009235D2 /* App.icon */; };
 		5087CD2D22F6E06B0013354C /* SparkleUpdateOperation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5087CD2C22F6E06B0013354C /* SparkleUpdateOperation.swift */; };
 		508D4E682FBA0A5C00C0D3C1 /* AppStoreUpdateCheckerTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 508D4E672FBA0A5C00C0D3C1 /* AppStoreUpdateCheckerTest.swift */; };
+		532612190300000000000002 /* AppStoreHandoffTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 532612190300000000000001 /* AppStoreHandoffTest.swift */; };
 		508D4E6A2FBC000000000001 /* AppDataStoreTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 508D4E692FBC000000000001 /* AppDataStoreTest.swift */; };
 		508D4E6C2FC000000000001 /* UpdateQueueTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 508D4E6B2FC000000000001 /* UpdateQueueTest.swift */; };
 		508D4E6E2FC000000000001 /* ReleaseNotesAuditTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 508D4E6D2FC000000000001 /* ReleaseNotesAuditTest.swift */; };
@@ -311,6 +314,8 @@
 		5039DE8622CA39C60088B39B /* UpdateOperation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateOperation.swift; sourceTree = "<group>"; };
 		5039DE8C22CAA2790088B39B /* AppStoreUpdateOperation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreUpdateOperation.swift; sourceTree = "<group>"; };
 		531202012FC0000000000001 /* AppStoreUpdateOffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreUpdateOffer.swift; sourceTree = "<group>"; };
+		532612190200000000000001 /* AppStoreHandoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreHandoff.swift; sourceTree = "<group>"; };
+		532612190100000000000001 /* AppStoreUpdateButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreUpdateButton.swift; sourceTree = "<group>"; };
 		503A5C0B2F14527800471DAA /* UpdateInstallHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstallHelper.swift; sourceTree = "<group>"; };
 		5040D45A28DBB753009BF379 /* HomebrewUpdateChecker.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = HomebrewUpdateChecker.swift; sourceTree = "<group>"; };
 		BABDFA16997BCBA8C7DEDB48 /* StandaloneCask.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = StandaloneCask.swift; sourceTree = "<group>"; };
@@ -348,6 +353,7 @@
 		5087CD2C22F6E06B0013354C /* SparkleUpdateOperation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SparkleUpdateOperation.swift; sourceTree = "<group>"; };
 		508D4E652FBD000000000001 /* AppListSnapshotTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppListSnapshotTest.swift; sourceTree = "<group>"; };
 		508D4E672FBA0A5C00C0D3C1 /* AppStoreUpdateCheckerTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreUpdateCheckerTest.swift; sourceTree = "<group>"; };
+		532612190300000000000001 /* AppStoreHandoffTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStoreHandoffTest.swift; sourceTree = "<group>"; };
 		508D4E692FBC000000000001 /* AppDataStoreTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDataStoreTest.swift; sourceTree = "<group>"; };
 		508D4E6B2FC000000000001 /* UpdateQueueTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateQueueTest.swift; sourceTree = "<group>"; };
 		508D4E6D2FC000000000001 /* ReleaseNotesAuditTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReleaseNotesAuditTest.swift; sourceTree = "<group>"; };
@@ -921,6 +927,8 @@
 			children = (
 				50C9F1092346386B00FD1802 /* AppStoreUpdateChecker.swift */,
 				531202012FC0000000000001 /* AppStoreUpdateOffer.swift */,
+				532612190200000000000001 /* AppStoreHandoff.swift */,
+				532612190100000000000001 /* AppStoreUpdateButton.swift */,
 				52E000022FE1000000000001 /* AppStoreUpdateService.swift */,
 				5083BD312F2EA93F00D087C7 /* AppStoreUpdateSettings.swift */,
 				5039DE8C22CAA2790088B39B /* AppStoreUpdateOperation.swift */,
@@ -1011,6 +1019,7 @@
 				316F6CDB398544F2C17DC0DA /* UpdateCheckDiscoveryTest.swift */,
 				66A1D5442BE91F0FB0A039CB /* UpdateProgressTest.swift */,
 				508D4E672FBA0A5C00C0D3C1 /* AppStoreUpdateCheckerTest.swift */,
+				532612190300000000000001 /* AppStoreHandoffTest.swift */,
 				52B000022FE0000000000001 /* UpdateRepositoryTest.swift */,
 			);
 			path = UpdateChecking;
@@ -1445,6 +1454,8 @@
 				50E4EB072B17DACB00A70A7D /* VersionParser.swift in Sources */,
 				5039DE8D22CAA2790088B39B /* AppStoreUpdateOperation.swift in Sources */,
 				531202012FC0000000000002 /* AppStoreUpdateOffer.swift in Sources */,
+				532612190200000000000002 /* AppStoreHandoff.swift in Sources */,
+				532612190100000000000002 /* AppStoreUpdateButton.swift in Sources */,
 				507375572789AB0300F371D8 /* AppListSnapshot.swift in Sources */,
 				501EF8ED2B9A665A00F0D759 /* BundleCollector.swift in Sources */,
 				A03100000000000000000002 /* InstalledAppVersion.swift in Sources */,
@@ -1549,6 +1560,7 @@
 				0521C977004E6C5E1CE255D2 /* InstallHelperTest.swift in Sources */,
 				508D4E6A2FBC000000000001 /* AppDataStoreTest.swift in Sources */,
 				508D4E682FBA0A5C00C0D3C1 /* AppStoreUpdateCheckerTest.swift in Sources */,
+				532612190300000000000002 /* AppStoreHandoffTest.swift in Sources */,
 				508D4E702FC100000000001 /* ComplexityBenchmarkTest.swift in Sources */,
 				508D4E6C2FC000000000001 /* UpdateQueueTest.swift in Sources */,
 				A10300000000000000000002 /* SparkleUpdateOperationTest.swift in Sources */,
@@ -1884,7 +1896,7 @@
 					"@executable_path/../Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.108;
+				MARKETING_VERSION = 0.109;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.max-langer.Latest.dev";
 				PRODUCT_MODULE_NAME = Latest;
 				PRODUCT_NAME = "Latest Dev";
@@ -1927,7 +1939,7 @@
 					"@executable_path/../Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.108;
+				MARKETING_VERSION = 0.109;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.max-langer.Latest.dev";
 				PRODUCT_MODULE_NAME = Latest;
 				PRODUCT_NAME = "Latest Dev";
