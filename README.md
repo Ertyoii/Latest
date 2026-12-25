@@ -83,7 +83,7 @@ Update All skips individual confirmations, restart and launch actions, and vendo
 
 Choose **Settings → General → Install App Store updates with → App Store**. By default, you finish the update in the App Store. This setting leaves earlier entries in Updated Recently unchanged.
 
-On macOS 27.3 or later you can optionally enable **Start individual updates with one click**. Choose **Request App Store Access…** and grant access only to **App Store** using [Choose Apps](https://support.apple.com/en-us/149699). Close the app you want to update and keep Latest in front.
+On macOS 27.3 or later you can optionally enable **Start individual updates with one click**. Choose **Request App Store Access…** and grant access only to **App Store** using [Choose Apps](https://support.apple.com/en-us/149699). Keep Latest in front while it checks the update. You can leave the other app running. If the App Store asks you to quit it, save your work before continuing.
 
 - To test a pending update safely, right-click **Update** in the detail pane and choose **Check Without Updating**. Latest requests the product page in the background and checks the button without pressing it.
 - To proceed, click **Update** in Latest. It repeats the checks and tries to press the verified button once. You do not need to open the App Store first. Apple may bring a sign-in or confirmation dialog forward.

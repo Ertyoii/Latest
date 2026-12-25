@@ -49,8 +49,9 @@ struct AppStoreUpdateButton: Sendable {
         pages += views.filter { $0.role == "AXList" && $0.identifier == "AppStore.productPage" }
       }
     }
-    guard !pages.isEmpty else { return .loading }
-    guard pages.count == 1, let sections = pages[0].children else { return .manual }
+    // During navigation the outgoing and incoming product pages can coexist.
+    guard pages.count == 1 else { return .loading }
+    guard let sections = pages[0].children else { return .manual }
 
     var headers = [Element]()
     var developers = [Element]()
@@ -127,6 +128,7 @@ struct AppStoreUpdateButton: Sendable {
     guard allowed() else { return nil }
     let store = AppStoreElement(AXUIElementCreateApplication(pid))
     var initialWindow: AppStoreElement?
+    var previousCandidate: AppStoreElement?
     while allowed() {
       if initialWindow == nil && store.isOpeningFirstWindow {
         try? await Task.sleep(for: .milliseconds(100))
@@ -137,16 +139,19 @@ struct AppStoreUpdateButton: Sendable {
       initialWindow = window
       switch lookup(in: window) {
       case .loading:
-        try? await Task.sleep(for: .milliseconds(150))
+        previousCandidate = nil
       case .manual:
         return nil
       case .ready(let candidate):
-        try? await Task.sleep(for: .milliseconds(150))
-        guard allowed(), await validateInstallation() else { return nil }
-        return confirm(
-          candidate, in: window, intent: intent, backgroundWindow: { store.backgroundWindow },
-          isAllowed: allowed, press: { $0.press() })
+        if previousCandidate == candidate {
+          guard allowed(), await validateInstallation() else { return nil }
+          return confirm(
+            candidate, in: window, intent: intent, backgroundWindow: { store.backgroundWindow },
+            isAllowed: allowed, press: { $0.press() })
+        }
+        previousCandidate = candidate
       }
+      try? await Task.sleep(for: .milliseconds(150))
     }
     return nil
   }

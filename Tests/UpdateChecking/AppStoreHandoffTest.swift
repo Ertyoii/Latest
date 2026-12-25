@@ -187,7 +187,6 @@ final class AppStoreHandoffTest: XCTestCase {
     let target = try target()
     XCTAssertEqual(target.lookup(in: window([header()], listID: "AppStore.search")), .loading)
     XCTAssertEqual(target.lookup(in: window([header()], sheet: true)), .manual)
-    XCTAssertEqual(target.lookup(in: window([header()], copies: 2)), .manual)
     var unreadable = header()
     unreadable.children = nil
     XCTAssertEqual(target.lookup(in: window([header(), unreadable])), .manual)
@@ -195,6 +194,30 @@ final class AppStoreHandoffTest: XCTestCase {
       target.lookup(in: window([Element("AXGroup", id: "other", children: header().children)])),
       .loading)
     XCTAssertEqual(target.lookup(in: Element("AXWindow", children: nil)), .manual)
+  }
+
+  func testCaffeinatedNavigationWaitsForOneProductPageAndRejectsOverlapAtPress() throws {
+    let name = "Caffeinated: Anti Sleep App"
+    let button = try XCTUnwrap(
+      AppStoreUpdateButton(
+        name: name, developer: "Yugen GmbH", version: "3.5.0", updateTitle: "Update"))
+    let notes = Element(
+      "AXStaticText", id: "AppStore.shelfItem.TitledParagraphCollectionViewCell",
+      detail: "Version 3.5.0, 15h ago, Changes")
+    func product(copies: Int) -> Element {
+      window([header(name)], developer: "Yugen GmbH", copies: copies, paragraph: notes)
+    }
+    let overlap = product(copies: 2)
+    let settled = product(copies: 1)
+    XCTAssertEqual(button.lookup(in: overlap), .loading)
+    XCTAssertEqual(button.lookup(in: settled), .ready(update))
+    XCTAssertNil(
+      button.confirm(
+        update, in: settled, intent: .update, backgroundWindow: { overlap }, isAllowed: { true },
+        press: { _ in
+          XCTFail("Never press while two product pages are visible")
+          return .failure
+        }))
   }
 
   func testConfirmationRechecksFocusIdentityConsentAndTheProduct() throws {

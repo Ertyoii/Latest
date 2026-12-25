@@ -14,7 +14,7 @@ extension AppStoreUpdateButton {
   }
 }
 
-/// Apple owns authentication, progress, cancellation and installation. A press never marks
+/// Apple owns quit prompts, authentication, progress and installation. A press never marks
 /// the app installed. Latest's next discovery of the changed bundle replaces this notice.
 @MainActor
 @Observable
@@ -24,7 +24,6 @@ final class AppStoreHandoff {
   enum Result: Sendable {
     case verified
     case accessRequired
-    case running
     case manual
     case sent
     case uncertain
@@ -43,7 +42,6 @@ final class AppStoreHandoff {
       case nil: String(localized: "Checking the App Store…")
       case .verified: String(localized: "Update button verified. No action taken.")
       case .accessRequired: String(localized: "Allow App Store access in Latest settings")
-      case .running: String(localized: "Quit the app before updating")
       case .manual: String(localized: "Couldn’t verify the Update button")
       case .sent: String(localized: "Update requested in the App Store")
       case .uncertain: String(localized: "Check update status in the App Store")
@@ -158,9 +156,6 @@ final class AppStoreHandoff {
     intent: AppStoreUpdateButton.Intent
   ) async -> Result {
     guard hasAccess else { return .accessRequired }
-    guard
-      NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleIdentifier).isEmpty
-    else { return .running }
     let id = entry.appStoreIdentifier
     guard NSApp.isActive, mayProceed, await isEligible(app: app, id: id),
       await canNavigateStore(), NSApp.isActive, mayProceed
@@ -208,8 +203,7 @@ final class AppStoreHandoff {
       let metadata = MDItemCreateWithURL(nil, app.fileURL as CFURL),
       let installedID = MDItemCopyAttribute(metadata, "kMDItemAppStoreAdamID" as CFString)
         as? NSNumber,
-      installedID.uint64Value == id,
-      NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleIdentifier).isEmpty
+      installedID.uint64Value == id
     else { return false }
     let copies = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: app.bundleIdentifier)
     return copies.count == 1
